@@ -6,21 +6,42 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only token: CI only checks out and tests.
+permissions:
+  contents: read
+
 jobs:
   secrets-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to full commit SHAs (the tag is in the
+      # comment); Dependabot keeps the pins current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
       - name: Scan for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          PATTERNS="sk-ant-|ANTHROPIC_API_KEY|ALPACA.*KEY|ALPACA.*SECRET|AKIA[A-Z0-9]{16}|BEGIN RSA PRIVATE KEY|BEGIN OPENSSH PRIVATE KEY"
-          if git diff --name-only HEAD~1 2>/dev/null | grep -Ev '\.github/(hooks|workflows)/' | xargs grep -lEi "$PATTERNS" 2>/dev/null; then
-            echo "::error::Potential secrets detected in changed files!"
+          # Every commit in the pull request or push, not just the last one.
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE="origin/$BASE_REF...HEAD"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="$BEFORE..HEAD"
+          else
+            RANGE="HEAD~1..HEAD"
+          fi
+          PATTERNS="sk-ant-|ANTHROPIC_API_KEY|ALPACA.*KEY|ALPACA.*SECRET|AKIA[A-Z0-9]{16}|BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|pypi-AgE[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}"
+          # Added lines only, outside the workflow and hook definitions
+          # (which contain the patterns themselves).
+          if git diff "$RANGE" -- . ':(exclude).github/hooks' ':(exclude).github/workflows' \
+              | grep -E '^\+' | grep -Ei "$PATTERNS"; then
+            echo "::error::Potential secrets detected in $RANGE"
             exit 1
           fi
-          echo "No secrets found."
+          echo "No secrets found in $RANGE."
 
   test:
     needs: secrets-scan
@@ -31,9 +52,9 @@ jobs:
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
       fail-fast: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true

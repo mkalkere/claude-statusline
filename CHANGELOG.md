@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1] - 2026-10-25
+
+Security hardening release ([#137](https://github.com/mkalkere/claude-statusline/issues/137)). It matters on multi-user Linux and other POSIX machines where several people share one system temp directory; on macOS and Windows the temp directory is already private to each user. Nothing changes for well-formed use on a single-user machine.
+
+### Security
+
+- **The cache directory is only used once it is confirmed to be yours.** claude-status keeps short-lived caches (git results, tool counts, the parsed config, the daily-spend ledger) in a directory in the system temp directory, named from a hash of your home path. That name is predictable, and until now a directory someone else had created there first was adopted anyway: the attempt to restrict it to mode 0700 failed silently, as its code comment acknowledged. Another local user could then plant files that claude-status would read and show in your status line, or replace a cache file with a symlink.
+
+  On POSIX the directory is now used only when it is a real directory (not a symlink), owned by you, and not writable by group or others. Permissions are only ever changed on a directory you own, since `chmod` follows symlinks. If the check fails, the cache moves to `$XDG_CACHE_HOME/claude-status` (or `~/.cache/claude-status`), which another user cannot create for you. If neither location can be made private, nothing is cached at all: reads miss, writes are skipped, the stale-file sweep does not run, and the daily-spend ledger is not used.
+
+- **Git results are cached in that same private directory.** The branch-name cache was a file directly in the shared temp directory, named from a hash of the working directory, so it could be created in advance by anyone who knew or guessed your project path — and its contents were shown as your branch name. It now lives in the private cache directory and is written atomically, and the git-extras cache no longer creates a directory of its own with default permissions.
+
+- **Branch names never carry control characters.** git refuses them in branch names, but a value read back from a cache file was printed as found. Control characters are now removed whichever way the branch name arrives, matching what v0.16.1 did for text from stdin.
+
+- **The stale-file sweep never runs in the shared temp root.** It deletes files older than two days from the cache directory; in the last-resort case where that was the temp root itself, it could have deleted other files there belonging to you.
+
+### Changed
+
+- **Release pipeline hardening.** Every GitHub Action is now pinned to a full commit SHA rather than a movable tag (`actions/checkout` v7.0.1, `actions/setup-python` v7.0.0, `pypa/gh-action-pypi-publish` v1.14.2), most importantly in the workflow that is allowed to publish to PyPI. CI runs with a read-only token, the publish job no longer keeps git credentials after checkout, and a Dependabot configuration keeps the pinned actions up to date. The CI secrets scan now checks every commit in a push or pull request rather than only the last one, and also recognises GitHub, PyPI and Slack token formats.
+- `SECURITY.md` lists what the package actually touches (it had grown since the list was written) and `ARCHITECTURE.md` describes the cache-directory rules.
+
+### Notes
+
+- 938 tests pass (+16; 940 run, with 6 tests skipped on Windows that check POSIX ownership and permissions — they run on the Linux and macOS CI jobs). The ownership checks are tested with a symlink planted at the predictable path (not used, and the target's permissions left untouched), a world-writable directory of your own (tightened and used), a directory reporting a different owner (left alone and not used), the fallback to the home cache, and the no-cache last resort for reads, writes and the sweep. Git caching is tested for its location, atomic writes, planted cache contents, git output containing control characters, and the no-cache case.
+- No other changes found by the review needed a fix: subprocesses are only run with argument lists, transcript reads are confined to `~/.claude/`, settings writes are atomic, there are no dependencies, and a scan of the full git history found no committed credentials.
+
 ## [0.17.0] - 2026-10-12
 
 ### Added
