@@ -13,12 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`--install` and `--uninstall` write settings.json atomically.** Both wrote the file in place, so a full disk or a crash mid-write could leave Claude Code with a truncated settings file. They now write a temporary file beside it and swap it in; if that fails the original is untouched, and both commands say so instead of `--install` printing a traceback. A symlinked settings.json (as dotfile managers set up) keeps its link, with the new content written to the file it points to, and the file's permissions are kept.
+- **`--install` and `--uninstall` write settings.json atomically.** Both wrote the file in place, so a full disk or a crash mid-write could leave Claude Code with a truncated settings file. They now write a temporary file beside it and swap it in; if that fails the original is untouched, and both commands say so instead of `--install` printing a traceback. A symlinked settings.json (as dotfile managers set up) keeps its link, with the new content written to the file it points to, and the file's permissions are kept, including while the new file is written.
 - **`--install` over a settings.json that is valid JSON but not an object** (for example `[]`) crashed with a `TypeError`. It is now handled like an unreadable file: the original is saved to `settings.json.bak` and a new settings file is written.
 
 ### Notes
 
-- 961 tests run (was 954: 10 added, 3 removed with the subagent hook installer). On Windows, 10 tests that need POSIX symlinks, ownership or permission bits are skipped; they run on the Linux and macOS CI jobs.
+- 962 tests run (was 954: 11 added, 3 removed with the subagent hook installer). On Windows, 11 tests that need POSIX symlinks, ownership or permission bits are skipped; they run on the Linux and macOS CI jobs.
 
 ## [0.17.1] - 2026-11-29
 

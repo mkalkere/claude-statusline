@@ -1583,8 +1583,10 @@ class TestGitCacheHardening(unittest.TestCase):
         self.assertEqual(self.calls, 2)
         self._git._write_extras_cache({"stash": 1})
         self.assertIsNone(self._git._read_extras_cache())
-        self.assertEqual(set(os.listdir(tempfile.gettempdir())) - before,
-                         set())
+        # Only our own names: other processes share the real temp dir.
+        new = set(os.listdir(tempfile.gettempdir())) - before
+        self.assertEqual({n for n in new
+                          if n.startswith(("branch_", "extras_"))}, set())
 
     def test_undecodable_branch_cache_is_a_miss(self):
         with open(self._git._cache_file(), "wb") as f:
@@ -12812,6 +12814,18 @@ class TestSubagentInstallFunnel(unittest.TestCase):
         self._capture(self._cli.cmd_uninstall)
         self.assertIn("caf\u00e9 \u2713", self._text())
         self.assertEqual(self._read()["note"], "caf\u00e9 \u2713")
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name == "posix",
+                         "POSIX symlinks and modes")
+    def test_symlinked_settings_mode_is_kept(self):
+        import stat as stat_mod
+        real = os.path.join(self._dir, "dotfiles-settings.json")
+        with open(real, "w") as f:
+            json.dump({}, f)
+        os.chmod(real, 0o600)
+        os.symlink(real, self._settings)
+        self._capture(self._cli.cmd_install, "default")
+        self.assertEqual(stat_mod.S_IMODE(os.stat(real).st_mode), 0o600)
 
     @unittest.skipUnless(os.name == "posix", "POSIX modes")
     def test_settings_mode_is_kept(self):

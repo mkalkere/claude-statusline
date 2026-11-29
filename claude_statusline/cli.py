@@ -2183,11 +2183,11 @@ def _detect_width_via_process_tree():
                 # Format: pid (comm) state ppid ...
                 # `comm` may contain spaces or parens, so split from the
                 # right of the closing paren.
-                stat = fh.read()
-                rparen = stat.rfind(")")
+                proc_stat = fh.read()
+                rparen = proc_stat.rfind(")")
                 if rparen < 0:
                     break
-                fields = stat[rparen + 1:].split()
+                fields = proc_stat[rparen + 1:].split()
                 if len(fields) < 2:
                     break
                 pid = int(fields[1])
@@ -3430,7 +3430,13 @@ def _write_settings(settings_file, settings, ensure_ascii=True):
         mode = None
     tmp = "{}.{}.tmp".format(target, os.getpid())
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        # Created with the existing file's mode (settings.json can hold
+        # API keys in `env`, so a 0600 file must never be readable by
+        # others, even briefly). Owner-write is kept so a failed
+        # replace can still delete the temp file on Windows.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     (mode | stat.S_IWUSR) if mode is not None else 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2, ensure_ascii=ensure_ascii)
             f.write("\n")
         os.replace(tmp, target)
@@ -3440,10 +3446,8 @@ def _write_settings(settings_file, settings, ensure_ascii=True):
         except OSError:
             pass
         raise
-    if mode is not None:
-        # Applied after the replace: copying a read-only mode onto the
-        # temp file first would stop it being cleaned up on Windows
-        # when the replace fails.
+    if mode is not None and not mode & stat.S_IWUSR:
+        # A read-only original stays read-only.
         try:
             os.chmod(target, mode)
         except OSError:
@@ -3485,10 +3489,8 @@ def cmd_install(theme_name="default"):
         "command": cmd,
     }
 
-    # Ensure directory exists
-    os.makedirs(os.path.dirname(settings_file), exist_ok=True)
-
     try:
+        os.makedirs(os.path.dirname(settings_file), exist_ok=True)
         _write_settings(settings_file, settings)
     except OSError as e:
         print("Error writing settings: {}".format(e), file=sys.stderr)
