@@ -1,28 +1,62 @@
 """Git branch detection with cross-platform caching."""
 
-import hashlib
 import json
 import os
+import re
 import subprocess
-import tempfile
 import time
+
+from . import sessions as _sessions
 
 _CACHE_TTL = 5  # seconds
 _NO_GIT_CACHE_TTL = 60  # seconds — longer TTL when git is not available
 
+# A branch name is shown in the user's terminal. git itself refuses
+# control characters in ref names, but the value can also come back
+# from the cache file, so it is cleaned on the way out either way.
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
-def _cache_file():
-    """Return a per-directory cache file path.
 
-    Uses a short hash of the current working directory so that
-    concurrent sessions in different repos do not share cache state.
-    """
+def _cwd_suffix():
+    """Short hash of the working directory, so sessions in different
+    repos do not share cache entries."""
     try:
         cwd = os.getcwd()
     except OSError:
         cwd = ""
-    suffix = hashlib.md5(cwd.encode("utf-8", errors="replace")).hexdigest()[:12]
-    return os.path.join(tempfile.gettempdir(), "claude_sl_cache_{}".format(suffix))
+    return _sessions._short_hash(cwd, 12)
+
+
+def _git_cache_path(prefix):
+    """Path for a git cache file in this user's private cache
+    directory (sessions._cache_dir, looked up at call time so tests
+    can redirect it), or None when only the shared temp root is
+    available — git results are then simply not cached."""
+    cache_dir = _sessions._cache_dir()
+    if _sessions._cache_is_shared(cache_dir):
+        return None
+    return os.path.join(cache_dir, "{}_{}".format(prefix, _cwd_suffix()))
+
+
+def _cache_file():
+    """Return the branch cache file path for the current directory."""
+    return _git_cache_path("branch")
+
+
+def _atomic_write(target, text):
+    """Write `text` to `target` via a per-process temp file and
+    os.replace, so concurrent sessions never publish each other's
+    half-written file."""
+    tmp = "{}.{}.tmp".format(target, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, target)
+    except (OSError, IOError):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def _read_cache():
@@ -31,27 +65,27 @@ def _read_cache():
     Uses a longer TTL for empty values (git not available) to avoid
     repeated subprocess timeouts on systems without git.
     """
+    path = _cache_file()
+    if path is None:
+        return None
     try:
-        path = _cache_file()
-        stat = os.stat(path)
-        with open(path, "r") as f:
-            value = f.read().strip()
+        st = os.stat(path)
+        with open(path, "r", encoding="utf-8") as f:
+            value = _CONTROL_CHARS_RE.sub("", f.read()).strip()
         # Use longer TTL when git is not available (empty cache)
         ttl = _NO_GIT_CACHE_TTL if not value else _CACHE_TTL
-        if time.time() - stat.st_mtime > ttl:
+        if time.time() - st.st_mtime > ttl:
             return None
         return value
-    except (OSError, IOError):
+    except (OSError, IOError, ValueError):
         return None
 
 
 def _write_cache(branch):
     """Write branch name to cache file."""
-    try:
-        with open(_cache_file(), "w") as f:
-            f.write(branch)
-    except (OSError, IOError):
-        pass
+    path = _cache_file()
+    if path is not None:
+        _atomic_write(path, branch)
 
 
 def get_branch():
@@ -75,7 +109,7 @@ def get_branch():
             timeout=2,
         )
         if result.returncode == 0:
-            branch = result.stdout.strip()
+            branch = _CONTROL_CHARS_RE.sub("", result.stdout).strip()
             _write_cache(branch)
             return branch
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
@@ -86,51 +120,32 @@ def get_branch():
 
 
 def _extras_cache_file():
-    """Return user-scoped cache file path for git extras."""
-    try:
-        cwd = os.getcwd()
-    except OSError:
-        cwd = ""
-    user_hash = hashlib.md5(
-        os.path.expanduser("~").encode("utf-8", "replace")
-    ).hexdigest()[:8]
-    suffix = hashlib.md5(cwd.encode("utf-8", errors="replace")).hexdigest()[:12]
-    cache_dir = os.path.join(
-        tempfile.gettempdir(), "claude_sl_{}".format(user_hash)
-    )
-    try:
-        os.makedirs(cache_dir, exist_ok=True)
-    except OSError:
-        cache_dir = tempfile.gettempdir()
-    return os.path.join(cache_dir, "extras_{}".format(suffix))
+    """Return the git extras cache file path for the current
+    directory, or None when there is no private cache directory."""
+    return _git_cache_path("extras")
 
 
 def _read_extras_cache():
     """Read cached git extras if still fresh."""
+    path = _extras_cache_file()
+    if path is None:
+        return None
     try:
-        path = _extras_cache_file()
-        stat = os.stat(path)
-        if time.time() - stat.st_mtime > _CACHE_TTL:
+        st = os.stat(path)
+        if time.time() - st.st_mtime > _CACHE_TTL:
             return None
-        with open(path, "r") as f:
-            return json.load(f)
-    except (OSError, IOError, json.JSONDecodeError, ValueError):
+        with open(path, "r", encoding="utf-8") as f:
+            value = json.load(f)
+        return value if isinstance(value, dict) else None
+    except (OSError, IOError, ValueError):
         return None
 
 
 def _write_extras_cache(data):
     """Write git extras to cache file atomically."""
-    target = _extras_cache_file()
-    tmp = target + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp, target)
-    except (OSError, IOError):
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    path = _extras_cache_file()
+    if path is not None:
+        _atomic_write(path, json.dumps(data))
 
 
 def get_git_extras():

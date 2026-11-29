@@ -1149,6 +1149,475 @@ class TestCacheDirPermissions(unittest.TestCase):
             shutil_mod.rmtree(tmp_root, ignore_errors=True)
 
 
+class TestCacheDirHardening(unittest.TestCase):
+    """#137: the cache directory is only used when it is provably this
+    user's and closed to others; otherwise the cache moves to the home
+    directory, and as a last resort nothing is cached at all."""
+
+    def setUp(self):
+        import shutil as shutil_mod
+        from claude_statusline import sessions as sess
+        self._shutil = shutil_mod
+        self._sess = sess
+        self._root = tempfile.mkdtemp(prefix="claude-status-harden-")
+        self._tmp = os.path.join(self._root, "tmp")
+        self._home_cache = os.path.join(self._root, "xdg")
+        os.makedirs(self._tmp)
+        self._orig_gettempdir = tempfile.gettempdir
+        tempfile.gettempdir = lambda: self._tmp
+        self._orig_xdg = os.environ.get("XDG_CACHE_HOME")
+        os.environ["XDG_CACHE_HOME"] = self._home_cache
+        self._orig_geteuid = getattr(os, "geteuid", None)
+
+    def tearDown(self):
+        tempfile.gettempdir = self._orig_gettempdir
+        if self._orig_xdg is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = self._orig_xdg
+        if self._orig_geteuid is not None:
+            os.geteuid = self._orig_geteuid
+        self._shutil.rmtree(self._root, ignore_errors=True)
+
+    def _candidate(self):
+        import hashlib as hashlib_mod
+        user_hash = hashlib_mod.md5(
+            os.path.expanduser("~").encode("utf-8", "replace")
+        ).hexdigest()[:8]
+        return os.path.join(self._tmp, "claude_sl_{}".format(user_hash))
+
+    def _real_cache_dir(self):
+        return _prev_cache_dir_fn()   # the REAL _cache_dir
+
+    def test_normal_case_uses_the_temp_location(self):
+        self.assertEqual(self._real_cache_dir(), self._candidate())
+        self.assertFalse(os.path.exists(
+            os.path.join(self._home_cache, "claude-status")))
+
+    def test_is_private_dir_basics(self):
+        d = os.path.join(self._root, "mine")
+        os.makedirs(d)
+        if hasattr(os, "chmod"):
+            os.chmod(d, 0o700)
+        self.assertTrue(self._sess._is_private_dir(d))
+        f = os.path.join(self._root, "file")
+        with open(f, "w") as fh:
+            fh.write("x")
+        self.assertFalse(self._sess._is_private_dir(f))
+        self.assertFalse(self._sess._is_private_dir(
+            os.path.join(self._root, "missing")))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_world_writable_dir_of_ours_is_repaired_and_used(self):
+        import stat as stat_mod
+        os.makedirs(self._candidate())
+        os.chmod(self._candidate(), 0o777)
+        self.assertEqual(self._real_cache_dir(), self._candidate())
+        self.assertEqual(
+            stat_mod.S_IMODE(os.stat(self._candidate()).st_mode), 0o700)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_symlink_at_the_temp_location_is_not_followed(self):
+        """Another user could put a symlink at the predictable path.
+        It must be neither used nor chmod-ed through."""
+        import stat as stat_mod
+        elsewhere = os.path.join(self._root, "elsewhere")
+        os.makedirs(elsewhere)
+        os.chmod(elsewhere, 0o755)
+        os.symlink(elsewhere, self._candidate())
+        chosen = self._real_cache_dir()
+        self.assertEqual(chosen, os.path.join(self._home_cache,
+                                              "claude-status"))
+        self.assertEqual(
+            stat_mod.S_IMODE(os.stat(elsewhere).st_mode), 0o755)
+        self.assertEqual(
+            stat_mod.S_IMODE(os.stat(chosen).st_mode), 0o700)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_dir_owned_by_someone_else_is_not_used(self):
+        """Simulated by making this process report a different uid:
+        every directory it finds then belongs to "someone else". It is
+        not chmod-ed, not used, and with the home location equally
+        foreign the shared root comes back — which means no cache."""
+        import stat as stat_mod
+        os.makedirs(self._candidate())
+        os.chmod(self._candidate(), 0o777)
+        real_uid = self._orig_geteuid()
+        os.geteuid = lambda: real_uid + 1
+        chosen = self._real_cache_dir()
+        os.geteuid = self._orig_geteuid
+        self.assertEqual(chosen, self._tmp)
+        self.assertTrue(self._sess._cache_is_shared(chosen))
+        self.assertEqual(
+            stat_mod.S_IMODE(os.stat(self._candidate()).st_mode), 0o777)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_relative_xdg_cache_home_is_ignored(self):
+        os.makedirs(self._candidate())
+        os.chmod(self._candidate(), 0o700)
+        os.environ["XDG_CACHE_HOME"] = "relative/path"
+        self.assertEqual(
+            self._sess._home_cache_dir(),
+            os.path.join(os.path.expanduser("~"), ".cache", "claude-status"))
+        os.environ["XDG_CACHE_HOME"] = ""
+        self.assertEqual(
+            self._sess._home_cache_dir(),
+            os.path.join(os.path.expanduser("~"), ".cache", "claude-status"))
+
+    def test_unusable_temp_location_falls_back_to_home(self):
+        """Something other than a directory at the predictable path
+        (here a plain file) sends the cache to the home location."""
+        with open(self._candidate(), "w") as f:
+            f.write("planted")
+        chosen = self._real_cache_dir()
+        self.assertEqual(chosen, os.path.join(self._home_cache,
+                                              "claude-status"))
+        self.assertTrue(os.path.isdir(chosen))
+        if os.name == "posix":
+            import stat as stat_mod
+            self.assertEqual(
+                stat_mod.S_IMODE(os.stat(chosen).st_mode), 0o700)
+
+    def test_no_usable_location_means_no_cache(self):
+        """Both locations blocked by plain files, so makedirs fails for
+        each: the shared root comes back, which callers treat as no
+        cache."""
+        with open(self._candidate(), "w") as f:
+            f.write("planted")
+        with open(self._home_cache, "w") as f:
+            f.write("not a directory")
+        chosen = self._real_cache_dir()
+        self.assertEqual(chosen, self._tmp)
+        self.assertTrue(self._sess._cache_is_shared(chosen))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_failed_chmod_rejects_the_dir(self):
+        """A world-writable directory of ours that cannot be tightened
+        is not trusted; the home location is used instead."""
+        os.makedirs(self._candidate())
+        os.chmod(self._candidate(), 0o777)
+        orig_chmod = os.chmod
+
+        def failing_chmod(p, mode, *a, **kw):
+            if p == self._candidate():
+                raise OSError("chmod refused")
+            return orig_chmod(p, mode, *a, **kw)
+
+        os.chmod = failing_chmod
+        self.addCleanup(setattr, os, "chmod", orig_chmod)
+        chosen = self._real_cache_dir()
+        self.assertEqual(chosen, os.path.join(self._home_cache,
+                                              "claude-status"))
+
+    def test_without_geteuid_a_directory_is_enough(self):
+        """The Windows rule, exercised on every platform by removing
+        os.geteuid: caching must stay on there."""
+        if hasattr(os, "geteuid"):
+            saved = os.geteuid
+            del os.geteuid
+            self.addCleanup(setattr, os, "geteuid", saved)
+        os.makedirs(self._candidate())
+        if os.name == "posix":
+            os.chmod(self._candidate(), 0o777)
+        self.assertTrue(self._sess._is_private_dir(self._candidate()))
+        self.assertEqual(self._real_cache_dir(), self._candidate())
+
+    def _without_md5(self):
+        """Make hashlib.md5 raise, as it does on FIPS-mode Pythons."""
+        orig_md5 = self._sess.hashlib.md5
+
+        def no_md5(*a, **kw):
+            raise ValueError("disabled for FIPS")
+
+        self._sess.hashlib.md5 = no_md5
+        self.addCleanup(setattr, self._sess.hashlib, "md5", orig_md5)
+
+    def test_short_hash_falls_back_to_sha256(self):
+        import hashlib as hashlib_mod
+        self.assertEqual(self._sess._short_hash("abc", 12),
+                         hashlib_mod.md5(b"abc").hexdigest()[:12])
+        self._without_md5()
+        self.assertEqual(self._sess._short_hash("abc", 12),
+                         hashlib_mod.sha256(b"abc").hexdigest()[:12])
+
+    def test_cache_dir_works_without_md5(self):
+        self._without_md5()
+        chosen = self._real_cache_dir()
+        self.assertTrue(chosen.startswith(
+            os.path.join(self._tmp, "claude_sl_")))
+        self.assertFalse(self._sess._cache_is_shared(chosen))
+
+    def test_cache_dir_never_raises(self):
+        """An error escaping from the directory checks turns into the
+        "no cache" answer, not a blank status line."""
+        orig = self._sess._make_private_dir
+
+        def broken(path):
+            raise ValueError("embedded null byte")
+
+        self._sess._make_private_dir = broken
+        self.addCleanup(setattr, self._sess, "_make_private_dir", orig)
+        chosen = self._real_cache_dir()
+        self.assertEqual(chosen, self._tmp)
+        self.assertTrue(self._sess._cache_is_shared(chosen))
+
+    def test_hashed_cache_names_work_without_md5(self):
+        """The tools, activity and cache-age readers hash an ID or a
+        transcript path into their cache names. Without md5 each must
+        still answer, and name its cache with the sha256 fallback."""
+        import hashlib as hashlib_mod
+        self._without_md5()
+        private = os.path.join(self._root, "private")
+        os.makedirs(private)
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: private
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+        # The transcript readers only accept paths under ~/.claude.
+        claude_dir = os.path.realpath(os.path.join(self._root, "claude"))
+        os.makedirs(claude_dir)
+        orig_real = self._sess._CLAUDE_DIR_REAL
+        self._sess._CLAUDE_DIR_REAL = claude_dir
+        self.addCleanup(setattr, self._sess, "_CLAUDE_DIR_REAL", orig_real)
+        transcript = os.path.join(claude_dir, "t.jsonl")
+        with open(transcript, "w") as f:
+            f.write(json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-11-29T10:00:00.000Z",
+                "message": {"content": [{"type": "tool_use"}]},
+            }) + "\n")
+
+        seen = []
+        real_short_hash = self._sess._short_hash
+
+        def spy(text, length):
+            seen.append(text)
+            return real_short_hash(text, length)
+
+        self._sess._short_hash = spy
+        self.addCleanup(setattr, self._sess, "_short_hash", real_short_hash)
+
+        self._sess.get_session_tool_count("abc-123")
+        self._sess.get_session_activity_count(transcript)
+        self._sess.get_last_assistant_timestamp_ms(transcript)
+        self.assertIn("abc-123", seen)
+        self.assertEqual(seen.count(transcript), 2)
+        sha = hashlib_mod.sha256(transcript.encode("utf-8")).hexdigest()[:12]
+        written = os.listdir(private)
+        self.assertTrue(any(sha in name for name in written), written)
+
+    def test_home_cache_needs_an_absolute_home(self):
+        """expanduser returns "~" unchanged when it cannot find a home
+        directory; a cache relative to the current directory must not
+        be used."""
+        os.environ.pop("XDG_CACHE_HOME", None)
+        orig = os.path.expanduser
+        os.path.expanduser = lambda p: p
+        self.addCleanup(setattr, os.path, "expanduser", orig)
+        self.assertIsNone(self._sess._home_cache_dir())
+
+    def test_doctor_reports_the_cache_state(self):
+        import claude_statusline.cli as cli_mod
+        saved = cli_mod._detect_terminal_width_report
+        cli_mod._detect_terminal_width_report = lambda data=None: (
+            120, [("test", "120 (winner)")])
+        self.addCleanup(setattr, cli_mod,
+                        "_detect_terminal_width_report", saved)
+
+        def doctor():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                cli_mod.cmd_doctor()
+            return [l for l in buf.getvalue().splitlines()
+                    if "Cache dir:" in l]
+
+        private = os.path.join(self._root, "private")
+        os.makedirs(private)
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: private
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+        self.assertEqual(doctor(), ["  Cache dir:  {}".format(private)])
+        self._sess._cache_dir = lambda: self._tmp
+        lines = doctor()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("DISABLED", lines[0])
+
+    def test_sweep_removes_orphaned_temp_files_after_an_hour(self):
+        d = os.path.join(self._root, "private")
+        os.makedirs(d)
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: d
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+        orphan = os.path.join(d, "tools_x.4242.tmp")
+        fresh = os.path.join(d, "tools_y.4243.tmp")
+        entry = os.path.join(d, "tools_z")
+        for p in (orphan, fresh, entry):
+            with open(p, "w") as f:
+                f.write("x")
+        two_hours_ago = time.time() - 7200
+        os.utime(orphan, (two_hours_ago, two_hours_ago))
+        os.utime(entry, (two_hours_ago, two_hours_ago))
+        self._sess._cleanup_stale_cache()
+        self.assertFalse(os.path.exists(orphan))
+        self.assertTrue(os.path.exists(fresh))   # may be mid-write
+        self.assertTrue(os.path.exists(entry))   # cache entries keep 2 days
+
+    def _with_shared_root(self):
+        """Point _cache_dir at the (test's) shared temp root."""
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: self._tmp
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+
+    def test_shared_root_is_never_read(self):
+        self._with_shared_root()
+        with open(os.path.join(self._tmp, "status_config"), "w") as f:
+            f.write('{"disabled": ["bar"]}')
+        self.assertIsNone(self._sess._read_cache("status_config", ttl=999))
+
+    def test_shared_root_is_never_written(self):
+        self._with_shared_root()
+        self._sess._write_cache("tools_x", {"count": 3})
+        self.assertEqual(os.listdir(self._tmp), [])
+
+    def test_shared_root_is_never_swept(self):
+        """The stale-file sweep deletes old files in the cache dir. In
+        the shared temp root those are not ours to delete."""
+        self._with_shared_root()
+        old = os.path.join(self._tmp, "someone_elses_file")
+        with open(old, "w") as f:
+            f.write("x")
+        long_ago = time.time() - 10 * 86400
+        os.utime(old, (long_ago, long_ago))
+        self._sess._cleanup_stale_cache()
+        self.assertTrue(os.path.exists(old))
+
+    def test_sweep_still_runs_in_the_private_dir(self):
+        """Positive control for the test above."""
+        d = os.path.join(self._root, "private")
+        os.makedirs(d)
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: d
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+        old = os.path.join(d, "tools_old")
+        with open(old, "w") as f:
+            f.write("x")
+        long_ago = time.time() - 10 * 86400
+        os.utime(old, (long_ago, long_ago))
+        self._sess._cleanup_stale_cache()
+        self.assertFalse(os.path.exists(old))
+
+
+class TestGitCacheHardening(unittest.TestCase):
+    """#137: git results are cached in the private cache directory
+    (not the shared temp root), and the branch name never carries
+    control characters, whichever way it arrives."""
+
+    def setUp(self):
+        import shutil as shutil_mod
+        from claude_statusline import git as git_mod
+        from claude_statusline import sessions as sess
+        self._shutil = shutil_mod
+        self._git = git_mod
+        self._sess = sess
+        self._dir = tempfile.mkdtemp(prefix="claude-status-gitcache-")
+        self._orig_cache_dir = sess._cache_dir
+        sess._cache_dir = lambda: self._dir
+        self._orig_run = git_mod.subprocess.run
+        self.calls = 0
+
+    def tearDown(self):
+        self._sess._cache_dir = self._orig_cache_dir
+        self._git.subprocess.run = self._orig_run
+        self._shutil.rmtree(self._dir, ignore_errors=True)
+
+    def _fake_git(self, stdout, returncode=0):
+        test = self
+
+        class _Result(object):
+            pass
+
+        def run(*args, **kwargs):
+            test.calls += 1
+            result = _Result()
+            result.returncode = returncode
+            result.stdout = stdout
+            return result
+
+        self._git.subprocess.run = run
+
+    def test_caches_live_in_the_private_cache_dir(self):
+        for path in (self._git._cache_file(), self._git._extras_cache_file()):
+            self.assertEqual(os.path.dirname(path), self._dir)
+            self.assertNotEqual(os.path.dirname(path), tempfile.gettempdir())
+
+    def test_branch_from_git_is_cleaned(self):
+        self._fake_git("feat\x1b]0;owned\x07/x\n")
+        self.assertEqual(self._git.get_branch(), "feat]0;owned/x")
+
+    def test_planted_branch_cache_is_cleaned(self):
+        with open(self._git._cache_file(), "w", encoding="utf-8") as f:
+            f.write("main\x1b[2J\x1b]0;owned\x07")
+        self._fake_git("should-not-be-called\n")
+        self.assertEqual(self._git.get_branch(), "main[2J]0;owned")
+        self.assertEqual(self.calls, 0)
+
+    def test_branch_is_cached_and_reused(self):
+        self._fake_git("main\n")
+        self.assertEqual(self._git.get_branch(), "main")
+        self.assertEqual(self._git.get_branch(), "main")
+        self.assertEqual(self.calls, 1)
+        # Written atomically: no temp file left behind.
+        self.assertEqual(sorted(os.listdir(self._dir)),
+                         [os.path.basename(self._git._cache_file())])
+
+    def test_no_caching_without_a_private_dir(self):
+        """With only the shared temp root available, git is asked every
+        time and nothing is written there."""
+        self._sess._cache_dir = lambda: tempfile.gettempdir()
+        before = set(os.listdir(tempfile.gettempdir()))
+        self._fake_git("main\n")
+        self.assertIsNone(self._git._cache_file())
+        self.assertIsNone(self._git._extras_cache_file())
+        self.assertEqual(self._git.get_branch(), "main")
+        self.assertEqual(self._git.get_branch(), "main")
+        self.assertEqual(self.calls, 2)
+        self._git._write_extras_cache({"stash": 1})
+        self.assertIsNone(self._git._read_extras_cache())
+        self.assertEqual(set(os.listdir(tempfile.gettempdir())) - before,
+                         set())
+
+    def test_undecodable_branch_cache_is_a_miss(self):
+        with open(self._git._cache_file(), "wb") as f:
+            f.write(b"\xff\xfe\xfd")
+        self._fake_git("main\n")
+        self.assertEqual(self._git.get_branch(), "main")
+        self.assertEqual(self.calls, 1)
+
+    def test_other_control_characters_are_removed(self):
+        self._fake_git("a\x00b\x7fc\x9bd\n")
+        self.assertEqual(self._git.get_branch(), "abcd")
+
+    def test_failed_atomic_write_leaves_nothing_behind(self):
+        orig_replace = self._git.os.replace
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        self._git.os.replace = failing_replace
+        self.addCleanup(setattr, self._git.os, "replace", orig_replace)
+        self._git._atomic_write(self._git._cache_file(), "main")
+        self.assertEqual(os.listdir(self._dir), [])
+
+    def test_extras_cache_must_be_an_object(self):
+        for text in ("[1, 2]", '"x"', "42", "not json"):
+            with open(self._git._extras_cache_file(), "w",
+                      encoding="utf-8") as f:
+                f.write(text)
+            self.assertIsNone(self._git._read_extras_cache(), text)
+        self._git._write_extras_cache({"stash": 2})
+        self.assertEqual(self._git._read_extras_cache(), {"stash": 2})
+
+
 class TestContextTokensSection(unittest.TestCase):
     """`context_tokens` (#113): absolute context display ctx:412K/1M.
     Numerator DERIVED from used_percentage × window size so the chip
@@ -2271,6 +2740,12 @@ class TestSessions(unittest.TestCase):
         redirected = sessions_mod._cache_dir
         assert _prev_cache_dir_fn is not None
         sessions_mod._cache_dir = _prev_cache_dir_fn
+        # A private temp root, so the result does not depend on who
+        # owns the real system temp directory on the test machine.
+        import shutil as shutil_mod
+        root = tempfile.mkdtemp(prefix="claude-status-scope-")
+        orig_gettempdir = tempfile.gettempdir
+        tempfile.gettempdir = lambda: root
         try:
             path = sessions_mod._cache_path("test")
             # Should contain a hash-based subdirectory, not flat /tmp
@@ -2278,7 +2753,9 @@ class TestSessions(unittest.TestCase):
             parent = os.path.basename(os.path.dirname(path))
             self.assertTrue(parent.startswith("claude_sl_"))
         finally:
+            tempfile.gettempdir = orig_gettempdir
             sessions_mod._cache_dir = redirected
+            shutil_mod.rmtree(root, ignore_errors=True)
 
     def test_get_budget_config_no_file(self):
         from claude_statusline.sessions import get_budget_config

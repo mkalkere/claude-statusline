@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 
@@ -67,38 +68,122 @@ _PROJECTS_DIR = os.path.join(_CLAUDE_DIR, "projects")
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
-def _cache_dir():
-    """Return a user-scoped cache directory to avoid multi-user collisions.
+def _short_hash(text, length):
+    """Hex digest prefix used to turn paths and IDs into cache file
+    names. md5 is refused by Python builds running in FIPS mode
+    (ValueError); sha256 is always allowed there, so it is used
+    instead. Not a security function: only the names change."""
+    data = text.encode("utf-8", errors="replace")
+    try:
+        digest = hashlib.md5(data)
+    except ValueError:
+        digest = hashlib.sha256(data)
+    return digest.hexdigest()[:length]
 
-    Created (and repaired) with mode 0o700: the directory name is
-    predictable from a username (md5 of the home path), and
-    ``exist_ok=True`` would silently adopt a directory pre-created by
-    another local user (classic /tmp squat). That mattered less when
-    the dir held only tool counts; since v0.12.0 it also holds
-    per-session daily spend records, so both reads (privacy) and
-    writes (a squatter planting ledger files to control what the
-    budget chip says) are worth hardening. BEST-EFFORT: if the dir is
-    already owned by another user, the chmod fails silently and this
-    protects nothing — the ledger's shared-tempdir guard in
-    record_and_get_daily_spend is the second line of defense for the
-    fallback path. chmod is a no-op-equivalent on Windows, where the
-    temp dir is already per-user.
+
+def _is_private_dir(path):
+    """Whether `path` is safe to keep this user's cache in.
+
+    POSIX: a real directory (not a symlink to one), owned by the
+    current user, and not writable by group or others. Anything else
+    could have been created — or still be writable — by another local
+    user, who could then plant files this program reads (and shows in
+    the user's terminal) or swap in a symlink for a file it writes.
+
+    Without os.geteuid (Windows) the temp directory, %TEMP%, is
+    already private to each user, so being a directory is enough.
     """
-    user_hash = hashlib.md5(
-        os.path.expanduser("~").encode("utf-8", "replace")
-    ).hexdigest()[:8]
-    path = os.path.join(tempfile.gettempdir(), "claude_sl_{}".format(user_hash))
+    if not hasattr(os, "geteuid"):
+        return os.path.isdir(path)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (stat.S_ISDIR(st.st_mode)
+            and st.st_uid == os.geteuid()
+            and not st.st_mode & 0o022)
+
+
+def _make_private_dir(path):
+    """Create `path` with mode 0o700 if needed, tighten it if it is
+    ours, and report whether it can be trusted (_is_private_dir).
+
+    Permissions are only changed on a real directory this user owns:
+    os.chmod follows symlinks, so calling it on whatever is at a
+    predictable path in a shared directory could change the mode of a
+    file somewhere else.
+    """
     try:
         os.makedirs(path, mode=0o700, exist_ok=True)
-        # makedirs mode is ignored when the dir already exists (and is
-        # masked by umask on create) — enforce explicitly, best-effort.
+    except OSError:
+        return False
+    if hasattr(os, "geteuid"):
         try:
-            os.chmod(path, 0o700)
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                # makedirs ignores `mode` for an existing directory and
+                # applies the umask to a new one; set it explicitly.
+                os.chmod(path, 0o700)
         except OSError:
             pass
-    except OSError:
-        return tempfile.gettempdir()
-    return path
+    return _is_private_dir(path)
+
+
+def _home_cache_dir():
+    """The per-user cache location under the home directory:
+    $XDG_CACHE_HOME/claude-status, else ~/.cache/claude-status.
+
+    None when no absolute location can be formed (expanduser leaves
+    "~" as-is when it cannot find a home directory, which would make
+    the result relative to whatever the current directory is).
+    """
+    base = os.environ.get("XDG_CACHE_HOME")
+    if not (isinstance(base, str) and os.path.isabs(base)):
+        home = os.path.expanduser("~")
+        if not os.path.isabs(home):
+            return None
+        base = os.path.join(home, ".cache")
+    return os.path.join(base, "claude-status")
+
+
+def _cache_dir():
+    """Return this user's private cache directory.
+
+    First choice is a directory in the system temp directory, named
+    from a hash of the home path (fast local storage, cleaned by the
+    OS). That name is predictable, so on a multi-user machine another
+    user could create it first; it is only used after
+    _make_private_dir has confirmed it is ours and closed to others.
+    If it is not, the cache moves to the home directory
+    (_home_cache_dir), which other users cannot pre-create.
+
+    Last resort, when neither can be made private, the shared temp
+    root itself is returned. Every caller treats that as "no cache":
+    _read_cache and _write_cache do nothing there, the stale-file
+    cleanup does not run there, and the daily-spend ledger refuses it
+    (record_and_get_daily_spend). The same "no cache" answer is given
+    if an OSError or ValueError escapes from the steps here, so a
+    caching problem can never blank the status line. Tests redirect
+    this function.
+    """
+    try:
+        user_hash = _short_hash(os.path.expanduser("~"), 8)
+        path = os.path.join(tempfile.gettempdir(),
+                            "claude_sl_{}".format(user_hash))
+        if _make_private_dir(path):
+            return path
+        fallback = _home_cache_dir()
+        if fallback is not None and _make_private_dir(fallback):
+            return fallback
+    except (OSError, ValueError):
+        pass
+    return tempfile.gettempdir()
+
+
+def _cache_is_shared(cache_dir):
+    """True when _cache_dir() could only offer the shared temp root,
+    where nothing should be read from or written to."""
+    return cache_dir == tempfile.gettempdir()
 
 
 def _cache_path(name):
@@ -107,9 +192,17 @@ def _cache_path(name):
 
 
 def _read_cache(name, ttl=None):
-    """Read a cached JSON value if still fresh."""
+    """Read a cached JSON value if still fresh.
+
+    Returns None — a miss — when the only cache location available is
+    the shared temp root (_cache_is_shared): a file there could have
+    been planted by another user.
+    """
     try:
-        path = _cache_path(name)
+        cache_dir = _cache_dir()
+        if _cache_is_shared(cache_dir):
+            return None
+        path = os.path.join(cache_dir, name)
         stat = os.stat(path)
         if time.time() - stat.st_mtime > (ttl or _CACHE_TTL):
             return None
@@ -128,8 +221,13 @@ def _write_cache(name, value):
     Periodically cleans up stale cache files (at most once per hour).
     """
     global _last_cleanup
-    target = _cache_path(name)
-    tmp = target + ".tmp"
+    cache_dir = _cache_dir()
+    if _cache_is_shared(cache_dir):
+        return  # nowhere private to write: see _read_cache
+    target = os.path.join(cache_dir, name)
+    # Per-process temp name: two sessions writing the same entry at
+    # once must not truncate each other's half-written file.
+    tmp = "{}.{}.tmp".format(target, os.getpid())
     try:
         with open(tmp, "w") as f:
             json.dump(value, f)
@@ -148,17 +246,26 @@ def _write_cache(name, value):
 
 
 def _cleanup_stale_cache():
-    """Remove cache files older than 2 days to prevent accumulation."""
+    """Remove cache files older than 2 days, and temp files older than
+    an hour, to prevent accumulation. Temp files carry the writer's
+    process ID, so one left by a process killed mid-write is never
+    reused; no write takes an hour, so an older one is an orphan."""
     try:
         cache_dir = _cache_dir()
+        if _cache_is_shared(cache_dir):
+            # Never sweep the shared temp root: everything there that
+            # this user can delete is not ours to delete.
+            return
         now = time.time()
         for entry in os.scandir(cache_dir):
-            if entry.is_file() and not entry.name.endswith(".tmp"):
-                try:
-                    if now - entry.stat().st_mtime > 172800:  # 2 days
-                        os.unlink(entry.path)
-                except OSError:
-                    pass
+            if not entry.is_file():
+                continue
+            max_age = 3600 if entry.name.endswith(".tmp") else 172800
+            try:
+                if now - entry.stat().st_mtime > max_age:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
     except OSError:
         pass
 
@@ -240,9 +347,7 @@ def get_session_tool_count(session_id):
     if not _SESSION_ID_RE.match(session_id):
         return 0
 
-    cache_key = "tools_{}".format(
-        hashlib.md5(session_id.encode("utf-8", errors="replace")).hexdigest()[:12]
-    )
+    cache_key = "tools_{}".format(_short_hash(session_id, 12))
     cached = _read_cache(cache_key, ttl=_TOOL_CACHE_TTL)
     if cached is not None:
         return cached.get("count", 0)
@@ -343,9 +448,7 @@ def get_session_activity_count(transcript_path):
     # on every render of a single huge assistant turn. The gave-up
     # key is checked first so a long turn doesn't trigger a 1 MiB
     # read just to discover what we already know.
-    path_hash = hashlib.md5(
-        transcript_path.encode("utf-8", errors="replace")
-    ).hexdigest()[:12]
+    path_hash = _short_hash(transcript_path, 12)
     cache_key = "activity_{}".format(path_hash)
     gave_up_key = "activity_gaveup_{}".format(path_hash)
 
@@ -421,9 +524,7 @@ def get_last_assistant_timestamp_ms(transcript_path):
     except (OSError, ValueError):
         return None
 
-    path_hash = hashlib.md5(
-        transcript_path.encode("utf-8", errors="replace")
-    ).hexdigest()[:12]
+    path_hash = _short_hash(transcript_path, 12)
     cache_key = "cache_age_ts_{}".format(path_hash)
 
     cached = _read_cache(cache_key, ttl=_CACHE_AGE_CACHE_TTL)
@@ -799,15 +900,17 @@ def get_budget_scope():
     return scope if scope == "session" else "daily"
 
 
-def _ledger_path(day, session_id):
-    """Cache-dir path for one session's daily spend ledger file.
+def _ledger_path(cache, day, session_id):
+    """Path in `cache` (the directory the caller already resolved and
+    checked) for one session's daily spend ledger file. Taking it as
+    an argument rather than calling _cache_dir() again means the file
+    can only land in the directory that passed the ledger_usable check.
 
     The session_id is hashed (same convention as the activity cache) so
     raw IDs never become filenames.
     """
-    sid12 = hashlib.md5(
-        session_id.encode("utf-8", errors="replace")).hexdigest()[:12]
-    return os.path.join(_cache_dir(), "spend_{}_{}.json".format(day, sid12))
+    sid12 = _short_hash(session_id, 12)
+    return os.path.join(cache, "spend_{}_{}.json".format(day, sid12))
 
 
 def _read_ledger(path):
@@ -895,14 +998,15 @@ def record_and_get_daily_spend(session_id, cost, duration_ms, _now=None):
     today = "{:04d}-{:02d}-{:02d}".format(t.tm_year, t.tm_mon, t.tm_mday)
 
     # Fallback guard: when _cache_dir() degrades to the SHARED temp
-    # root (its makedirs-failed fallback), skip ledger file IO
+    # root (its last resort when neither the temp nor the home location
+    # can be made private), skip ledger file IO
     # entirely — writing would put spend records world-readable in
     # /tmp, and READING would sum spend_* files plantable by any
     # local user directly into the displayed total. The own-session
     # in-memory contribution below still works, so the chip degrades
     # to an honest partial total instead of a poisonable one.
     cache = _cache_dir()
-    ledger_usable = cache != tempfile.gettempdir()
+    ledger_usable = not _cache_is_shared(cache)
 
     def _started_today():
         # try/except because _safe_num guarantees FINITE, not
@@ -933,7 +1037,7 @@ def record_and_get_daily_spend(session_id, cost, duration_ms, _now=None):
     if cost is not None:
         cur = max(0.0, float(cost))
         if ledger_usable and session_id and isinstance(session_id, str):
-            path = _ledger_path(today, session_id)
+            path = _ledger_path(cache, today, session_id)
             own_name = os.path.basename(path)
             entry = _read_ledger(path)
             base = _safe_entry_num(entry, "base") if entry else None
@@ -1003,8 +1107,9 @@ def _safe_entry_num(entry, key):
 
 
 def _write_ledger(path, value):
-    """Atomic ledger write (tmp + os.replace), best-effort."""
-    tmp = path + ".tmp"
+    """Atomic ledger write (per-process tmp + os.replace),
+    best-effort."""
+    tmp = "{}.{}.tmp".format(path, os.getpid())
     try:
         with open(tmp, "w") as f:
             json.dump(value, f)

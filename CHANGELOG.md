@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1] - 2026-11-29
+
+Security hardening release ([#137](https://github.com/mkalkere/claude-statusline/issues/137)). It matters on multi-user Linux and other POSIX machines where several people share one system temp directory; on macOS and Windows the temp directory is already private to each user. Nothing changes for well-formed use on a single-user machine.
+
+### Security
+
+- **The cache directory is only used once it is confirmed to be yours.** claude-status keeps short-lived caches (git results, tool counts, the parsed config, the daily-spend ledger) in a directory in the system temp directory, named from a hash of your home path. That name is predictable, and until now a directory someone else had created there first was adopted anyway: the attempt to restrict it to mode 0700 failed silently, as its code comment acknowledged. Another local user could then plant files that claude-status would read and show in your status line, or replace a cache file with a symlink.
+
+  On POSIX the directory is now used only when it is a real directory (not a symlink), owned by you, and not writable by group or others. Permissions are only ever changed on a directory you own, since `chmod` follows symlinks. If the check fails, the cache moves to `$XDG_CACHE_HOME/claude-status` (or `~/.cache/claude-status`), which another user cannot create for you. If neither location can be made private, nothing is cached at all: reads miss, writes are skipped, the stale-file sweep does not run, and the daily-spend ledger is not used.
+
+- **Git results are cached in that same private directory.** The branch-name cache was a file directly in the shared temp directory, named from a hash of the working directory, so it could be created in advance by anyone who knew or guessed your project path — and its contents were shown as your branch name. It now lives in the private cache directory and is written atomically, and the git-extras cache no longer creates a directory of its own with default permissions.
+
+- **Branch names never carry control characters.** git refuses them in branch names, but a value read back from a cache file was printed as found. Control characters are now removed whichever way the branch name arrives, matching what v0.16.1 did for text from stdin.
+
+- **A caching problem can no longer blank the status line.** Looking up the cache directory now gives the "no cache" answer instead of raising when something goes wrong. On a Python built in FIPS mode, which refuses the md5 hash used to name cache files, the tools, activity and cache-age sections used to raise and blank the whole line; cache file names now fall back to sha256 there. Cache, ledger and git temp files are named per process, so two sessions writing the same entry at once can no longer replace each other's half-written file. The daily-spend ledger is written to the directory that was checked for it, not to a second lookup of it.
+
+- **The stale-file sweep never runs in the shared temp root.** It also removes temp files left behind by a process killed mid-write once they are an hour old. It deletes files older than two days from the cache directory; in the last-resort case where that was the temp root itself, it could have deleted other files there belonging to you.
+
+### Changed
+
+- **Release pipeline hardening.** Every GitHub Action is now pinned to a full commit SHA rather than a movable tag (`actions/checkout` v7.0.1, `actions/setup-python` v7.0.0, `pypa/gh-action-pypi-publish` v1.14.2), most importantly in the workflow that is allowed to publish to PyPI. CI runs with a read-only token, the publish job no longer keeps git credentials after checkout, and a Dependabot configuration keeps the pinned actions up to date. The CI secrets scan now checks every commit in a push or pull request rather than only the last one, also recognises GitHub, PyPI and Slack token formats, and fails if it cannot compute the diff instead of reporting that nothing was found.
+- `claude-status --doctor` shows the cache directory in use, or that caching is disabled because no directory could be confirmed private.
+- `SECURITY.md` lists what the package actually touches (it had grown since the list was written) and `ARCHITECTURE.md` describes the cache-directory rules.
+
+### Notes
+
+- 954 tests run (was 924, +30). On Windows, 7 tests that check POSIX ownership and permissions are skipped; they run on the Linux and macOS CI jobs. The ownership checks are tested with a symlink planted at the predictable path (not used, and the target's permissions left untouched), a world-writable directory of your own (tightened and used), a directory reporting a different owner (left alone and not used), a directory that cannot be tightened (not used), the fallback to the home cache, the Windows rule exercised on every platform, a cache-directory lookup that raises, a Python without md5 (cache names and the tools, activity and cache-age sections), orphaned temp files, a home directory that cannot be found, and the no-cache last resort for reads, writes, the sweep and `--doctor`. Git caching is tested for its location, atomic writes, planted and undecodable cache contents, git output containing control characters, a failed write leaving no temp file behind, and the no-cache case.
+- No other changes found by the review needed a fix: subprocesses are only run with argument lists, transcript reads are confined to `~/.claude/`, there are no dependencies, and a scan of the full git history found no committed credentials.
+
 ## [0.17.0] - 2026-10-12
 
 ### Added

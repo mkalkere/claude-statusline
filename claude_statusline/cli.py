@@ -3874,6 +3874,18 @@ def cmd_doctor():
     print("  Temp dir:   {} ({})".format(
         tmp, "writable" if os.access(tmp, os.W_OK) else "NOT WRITABLE"
     ))
+    # Caching switches itself off when no directory can be confirmed
+    # private (sessions._cache_dir); without this line that would only
+    # show up as slower renders.
+    from . import sessions as _sessions_mod
+    cache = _sessions_mod._cache_dir()
+    if _sessions_mod._cache_is_shared(cache):
+        print("  Cache dir:  DISABLED (could not set up a directory "
+              "that only you can write to; tried the temp directory "
+              "and {})".format(_sessions_mod._home_cache_dir()
+                               or "~/.cache/claude-status"))
+    else:
+        print("  Cache dir:  {}".format(cache))
     print()
 
     # Check git

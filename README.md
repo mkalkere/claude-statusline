@@ -18,7 +18,7 @@ uvx claude-status --demo    # or: pipx run claude-status --demo
 ![claude-status default theme](https://raw.githubusercontent.com/mkalkere/claude-statusline/main/assets/themes/default.svg)
 
 ```
-Line 1:  [████████░░░░░░░░░░░░] │ in:412K out:18K │ cache:46% │ $0.73 │ burn:66K/min │ 5h:34% 7d:18% ~2h00m │ (1M) │ tools:42 │ sessions:3 │ v0.17.0 │ CC:2.1.197 │ 15:30
+Line 1:  [████████░░░░░░░░░░░░] │ in:412K out:18K │ cache:46% │ $0.73 │ burn:66K/min │ 5h:34% 7d:18% ~2h00m │ (1M) │ tools:42 │ sessions:3 │ v0.17.1 │ CC:2.1.197 │ 15:30
 Line 2:  12m05s │ api:5m12s │ speed:2.6K/s │ +247 -38 │ ⎇ myapp/feat/statusline │ last:5m00s │ ✦ refactor auth │ Sonnet 5 │ style:explanatory │ dirs:+1 │ effort:high
 ```
 
@@ -95,7 +95,7 @@ The two tables below list each section under the line it belongs to. On a wide t
 | Thinking | `think` | Shown when extended thinking is enabled for the session. Reads `thinking.enabled` from stdin; surfaces only the on state (an off badge would be noise). Opt-in via custom theme. |
 | Pull Request | `PR#86 ok` / `MR#42 ok` | Current pull request (GitHub) or merge request (GitLab) number when detected, clickable to its page via OSC 8. Renders `MR#` when Claude Code reports `pr.kind` as `mr` (v2.1.234+), `PR#` otherwise. Reads `pr.number` / `pr.url` from stdin (newer Claude Code releases) with `github.pr_number` / `github.pr_url` as a fallback for older releases. When `pr.review_state` is present, a short status token follows the number: `ok` (approved), `chg` (changes requested), `rev` (pending review), `draft`. For GitLab merge requests `ok` reflects that GitLab reports the MR *mergeable*, which is not the same as a human approval. Opt-in via custom theme. |
 | Cost Breakdown | `mcp:$0.80` | Largest non-base cost category from `cost.by_category` (newer Claude Code releases). Falls back to `other:$N` (sum) when no single category exceeds $0.01 but multiple together do. Opt-in via custom theme. |
-| Version | `v0.17.0` | claude-status version |
+| Version | `v0.17.1` | claude-status version |
 | CC Version | `CC:2.1.219` | Claude Code application version |
 | Clock | `15:30` | Current time |
 

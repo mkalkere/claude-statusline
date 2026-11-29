@@ -6,21 +6,51 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only token: CI only checks out and tests.
+permissions:
+  contents: read
+
 jobs:
   secrets-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to full commit SHAs (the tag is in the
+      # comment); Dependabot keeps the pins current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
       - name: Scan for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          PATTERNS="sk-ant-|ANTHROPIC_API_KEY|ALPACA.*KEY|ALPACA.*SECRET|AKIA[A-Z0-9]{16}|BEGIN RSA PRIVATE KEY|BEGIN OPENSSH PRIVATE KEY"
-          if git diff --name-only HEAD~1 2>/dev/null | grep -Ev '\.github/(hooks|workflows)/' | xargs grep -lEi "$PATTERNS" 2>/dev/null; then
-            echo "::error::Potential secrets detected in changed files!"
+          # Every commit in the pull request or push, not just the last one.
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE="origin/$BASE_REF...HEAD"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+              && git rev-parse --verify -q "$BEFORE^{commit}" >/dev/null; then
+            RANGE="$BEFORE..HEAD"
+          else
+            if [ "$EVENT_NAME" = "push" ]; then
+              echo "::warning::Push base $BEFORE is not available; scanning only the last commit"
+            fi
+            RANGE="HEAD~1..HEAD"
+          fi
+          PATTERNS="sk-ant-|ANTHROPIC_API_KEY|ALPACA.*KEY|ALPACA.*SECRET|AKIA[A-Z0-9]{16}|BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|pypi-AgE[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}"
+          # Added lines only, outside the workflow and hook definitions
+          # (which contain the patterns themselves).
+          # Diff to a file first: a failing `git diff` inside the `if`
+          # pipeline would otherwise read as "no secrets found".
+          if ! git diff "$RANGE" -- . ':(exclude).github/hooks' ':(exclude).github/workflows' > "$RUNNER_TEMP/scan.diff"; then
+            echo "::error::Could not diff $RANGE"
             exit 1
           fi
-          echo "No secrets found."
+          if grep -E '^\+' "$RUNNER_TEMP/scan.diff" | grep -Ei "$PATTERNS"; then
+            echo "::error::Potential secrets detected in $RANGE"
+            exit 1
+          fi
+          echo "No secrets found in $RANGE."
 
   test:
     needs: secrets-scan
@@ -29,11 +59,23 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        # The current Ubuntu runner image has no Python 3.8 or 3.9
+        # builds; test those on the previous LTS image instead.
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.8"
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.8"
+          - os: ubuntu-24.04
+            python-version: "3.9"
       fail-fast: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true

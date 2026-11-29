@@ -68,7 +68,7 @@ Git and session data is cached to temp files to avoid expensive subprocess/files
 | Effort level | 30s | Toggles are infrequent |
 
 Cache files are:
-- **User-scoped** — stored in a `claude_sl_<user_hash>/` subdirectory of the system temp dir
+- **User-scoped and private** — stored in a `claude_sl_<user_hash>/` subdirectory of the system temp dir. That name is predictable, so on POSIX the directory is only used once it is confirmed to be a real directory (not a symlink), owned by the current user, and not writable by group or others (`sessions._is_private_dir`); permissions are only ever changed on a directory the user owns. If the check fails the cache moves to `$XDG_CACHE_HOME/claude-status` (or `~/.cache/claude-status`). If neither can be made private, nothing is cached: reads miss, writes are skipped, and the stale-file sweep and the daily-spend ledger do not run. Git results use the same directory.
 - **Atomic** — written via `os.replace()` to prevent partial reads
 - **Self-cleaning** — files older than 2 days are removed periodically
 
