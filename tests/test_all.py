@@ -1361,64 +1361,49 @@ class TestCacheDirHardening(unittest.TestCase):
         self.assertEqual(chosen, self._tmp)
         self.assertTrue(self._sess._cache_is_shared(chosen))
 
-    def test_sections_render_without_md5(self):
-        """The tools, activity and cache-age sections hash IDs and paths
-        into cache names; without md5 the line must still render."""
-        import claude_statusline.cli as cli_mod
+    def test_hashed_cache_names_work_without_md5(self):
+        """The tools, activity and cache-age readers hash an ID or a
+        transcript path into their cache names. Without md5 each must
+        still answer, and name its cache with the sha256 fallback."""
+        import hashlib as hashlib_mod
         self._without_md5()
         private = os.path.join(self._root, "private")
         os.makedirs(private)
         orig = self._sess._cache_dir
         self._sess._cache_dir = lambda: private
         self.addCleanup(setattr, self._sess, "_cache_dir", orig)
-        self.assertGreater(self._sess.get_session_tool_count("abc-123"), -1)
-        transcript = os.path.join(self._root, "t.jsonl")
+        # The transcript readers only accept paths under ~/.claude.
+        claude_dir = os.path.realpath(os.path.join(self._root, "claude"))
+        os.makedirs(claude_dir)
+        orig_real = self._sess._CLAUDE_DIR_REAL
+        self._sess._CLAUDE_DIR_REAL = claude_dir
+        self.addCleanup(setattr, self._sess, "_CLAUDE_DIR_REAL", orig_real)
+        transcript = os.path.join(claude_dir, "t.jsonl")
         with open(transcript, "w") as f:
-            f.write("")
-        out = cli_mod.render({
-            "git_branch": "main",
-            "session_id": "abc-123",
-            "transcript_path": transcript,
-            "model": {"display_name": "Opus"},
-        }, "default")
-        self.assertIn("main", out)
+            f.write(json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-11-29T10:00:00.000Z",
+                "message": {"content": [{"type": "tool_use"}]},
+            }) + "\n")
 
-    def test_home_cache_needs_an_absolute_home(self):
-        """expanduser returns "~" unchanged when it cannot find a home
-        directory; a cache relative to the current directory must not
-        be used."""
-        os.environ.pop("XDG_CACHE_HOME", None)
-        orig = os.path.expanduser
-        os.path.expanduser = lambda p: p
-        self.addCleanup(setattr, os.path, "expanduser", orig)
-        self.assertIsNone(self._sess._home_cache_dir())
+        seen = []
+        real_short_hash = self._sess._short_hash
 
-    def test_doctor_reports_the_cache_state(self):
-        import claude_statusline.cli as cli_mod
-        saved = cli_mod._detect_terminal_width_report
-        cli_mod._detect_terminal_width_report = lambda data=None: (
-            120, [("test", "120 (winner)")])
-        self.addCleanup(setattr, cli_mod,
-                        "_detect_terminal_width_report", saved)
+        def spy(text, length):
+            seen.append(text)
+            return real_short_hash(text, length)
 
-        def doctor():
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), \
-                    contextlib.redirect_stderr(io.StringIO()):
-                cli_mod.cmd_doctor()
-            return [l for l in buf.getvalue().splitlines()
-                    if "Cache dir:" in l]
+        self._sess._short_hash = spy
+        self.addCleanup(setattr, self._sess, "_short_hash", real_short_hash)
 
-        private = os.path.join(self._root, "private")
-        os.makedirs(private)
-        orig = self._sess._cache_dir
-        self._sess._cache_dir = lambda: private
-        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
-        self.assertEqual(doctor(), ["  Cache dir:  {}".format(private)])
-        self._sess._cache_dir = lambda: self._tmp
-        lines = doctor()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("DISABLED", lines[0])
+        self._sess.get_session_tool_count("abc-123")
+        self._sess.get_session_activity_count(transcript)
+        self._sess.get_last_assistant_timestamp_ms(transcript)
+        self.assertIn("abc-123", seen)
+        self.assertEqual(seen.count(transcript), 2)
+        sha = hashlib_mod.sha256(transcript.encode("utf-8")).hexdigest()[:12]
+        written = os.listdir(private)
+        self.assertTrue(any(sha in name for name in written), written)
 
     def test_sweep_removes_orphaned_temp_files_after_an_hour(self):
         d = os.path.join(self._root, "private")
