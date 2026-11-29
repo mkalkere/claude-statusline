@@ -37,11 +37,7 @@ settings_state=ok
 subagent=<installed | installed_missing_flag | not_installed>
 ```
 
-`subagent` reports the optional `subagentStatusLine` hook (per-task agent rows, v0.13.0+). To enable it on the user's behalf, add to settings.json alongside `statusLine`:
-
-```json
-"subagentStatusLine": {"type": "command", "command": "claude-status --subagent"}
-```
+`subagent` reports whether settings.json holds a `subagentStatusLine` entry for claude-status. Claude Code 2.1.323 removed that setting (the key still loads but does nothing), so do not add it on the user's behalf; the line stays in the output so parsers that expect a fixed line count keep working.
 
 **Exit codes** (relied on by scripts):
 - `0` — installed and ready

@@ -1,6 +1,7 @@
 """CLI entry point for claude-status."""
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2181,11 +2183,11 @@ def _detect_width_via_process_tree():
                 # Format: pid (comm) state ppid ...
                 # `comm` may contain spaces or parens, so split from the
                 # right of the closing paren.
-                stat = fh.read()
-                rparen = stat.rfind(")")
+                proc_stat = fh.read()
+                rparen = proc_stat.rfind(")")
                 if rparen < 0:
                     break
-                fields = stat[rparen + 1:].split()
+                fields = proc_stat[rparen + 1:].split()
                 if len(fields) < 2:
                     break
                 pid = int(fields[1])
@@ -2722,6 +2724,10 @@ def render(data, theme_name="default"):
 # `claude-status --subagent` is the documented interface; a payload
 # arriving on the plain command is auto-detected as a convenience
 # fallback (stderr breadcrumb suggests the flag).
+#
+# Claude Code 2.1.323 removed the setting (#139): the key still loads
+# but is ignored. The renderer stays for 2.1.322 and earlier; --setup no
+# longer offers the hook and --doctor flags an entry as removable.
 
 # Terminal task statuses: rows are emitted only for tasks that are
 # (or may be) running. Omitting the id for finished tasks hands the
@@ -3294,7 +3300,9 @@ def cmd_print_config():
       settings_path     absolute path to the settings.json we inspected
       settings_state    ok | missing | unreadable
       subagent          installed | installed_missing_flag | not_installed
-                        (state of the subagentStatusLine hook; the
+                        (state of the subagentStatusLine hook, kept
+                        for parser compatibility — Claude Code 2.1.323
+                        removed the hook; the
                         _missing_flag variant means the hook points at
                         claude-status but lacks --subagent)
 
@@ -3398,64 +3406,52 @@ def cmd_print_config():
     sys.exit(0 if installed else 1)
 
 
-def _subagent_command(theme_name="default"):
-    """The settings.json command string for the subagent hook —
-    same construction as the statusLine command, plus --subagent."""
-    cmd = "claude-status"
-    if theme_name != "default":
-        cmd += " --theme {}".format(theme_name)
-    return cmd + " --subagent"
+def _write_settings(settings_file, settings, ensure_ascii=True):
+    """Write settings.json atomically: a temp file beside it, then
+    os.replace, so a full disk or a crash mid-write can never leave
+    Claude Code with a truncated settings file.
 
-
-def _install_subagent_hook(theme_name="default"):
-    """Write the subagentStatusLine key into settings.json.
-
-    Returns True on success. Read-modify-ATOMIC-write (tmp +
-    os.replace); deliberately makes NO .bak of its own — the only
-    caller is the --setup wizard's opt-in question, which runs
-    seconds after cmd_install already created settings.json.bak.
-    Never called unconditionally: the setting's minimum Claude Code
-    version is undocumented upstream, and interactive setup is where
-    the user can check their version.
+    A symlinked settings.json (common with dotfile managers) is
+    written through to its target, keeping the link, and the existing
+    file's permission bits are carried over to the replacement. Being a
+    replacement rather than a rewrite, the new file belongs to the user
+    running the command and a hard link to the old one is not updated.
+    Raises OSError if the write fails; the original is then untouched.
     """
-    settings_file = _settings_path()
-    settings = {}
-    if os.path.exists(settings_file):
-        try:
-            with open(settings_file, "r", encoding="utf-8") as f:
-                settings = json.load(f)
-            if not isinstance(settings, dict):
-                settings = {}
-        except (json.JSONDecodeError, IOError) as e:
-            print("  Warning: could not read settings: {}".format(e))
-            return False
-    settings["subagentStatusLine"] = {
-        "type": "command",
-        "command": _subagent_command(theme_name),
-    }
-    # Atomic write (tmp + os.replace, the ledger/cache pattern): a
-    # disk-full mid-dump on a plain open() would leave settings.json
-    # truncated mid-JSON — corrupting the user's Claude Code config is
-    # the #96 incident class and never acceptable from a wizard step.
-    tmp = settings_file + ".tmp"
+    target = os.path.realpath(settings_file)
+    if os.path.islink(target):
+        # realpath gives up on a symlink loop and returns a link; the
+        # old in-place write failed there too, so fail the same way.
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links",
+                      settings_file)
     try:
-        os.makedirs(os.path.dirname(settings_file), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(settings, f, indent=2)
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        mode = None
+    tmp = "{}.{}.tmp".format(target, os.getpid())
+    try:
+        # Created with the existing file's mode (settings.json can hold
+        # API keys in `env`, so a 0600 file must never be readable by
+        # others, even briefly). Owner-write is kept so a failed
+        # replace can still delete the temp file on Windows.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     (mode | stat.S_IWUSR) if mode is not None else 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2, ensure_ascii=ensure_ascii)
             f.write("\n")
-        os.replace(tmp, settings_file)
-    except OSError as e:
+        os.replace(tmp, target)
+    except OSError:
         try:
             os.unlink(tmp)
         except OSError:
             pass
-        print("  Warning: could not write settings: {}".format(e))
-        print("  Your settings.json was NOT modified (atomic write "
-              "failed before replace); a .bak from the install step "
-              "may also exist alongside it.")
-        return False
-    print("  subagentStatusLine: {}".format(_subagent_command(theme_name)))
-    return True
+        raise
+    if mode is not None and not mode & stat.S_IWUSR:
+        # A read-only original stays read-only.
+        try:
+            os.chmod(target, mode)
+        except OSError:
+            pass
 
 
 def cmd_install(theme_name="default"):
@@ -3475,9 +3471,12 @@ def cmd_install(theme_name="default"):
             with open(settings_file, "r", encoding="utf-8") as f:
                 settings = json.load(f)
         except (json.JSONDecodeError, IOError):
+            settings = None
+        if not isinstance(settings, dict):
             print("Warning: could not parse existing settings.json")
             print("  Backup saved to: {}.bak".format(settings_file))
             print("  Creating new settings with statusLine config only")
+            settings = {}
 
     # Build command
     cmd = "claude-status"
@@ -3490,25 +3489,19 @@ def cmd_install(theme_name="default"):
         "command": cmd,
     }
 
-    # Ensure directory exists
-    os.makedirs(os.path.dirname(settings_file), exist_ok=True)
-
-    # Write settings
-    with open(settings_file, "w", encoding="utf-8") as f:
-        json.dump(settings, f, indent=2)
-        f.write("\n")
+    try:
+        os.makedirs(os.path.dirname(settings_file), exist_ok=True)
+        _write_settings(settings_file, settings)
+    except OSError as e:
+        print("Error writing settings: {}".format(e), file=sys.stderr)
+        print("  {} was not changed.".format(settings_file),
+              file=sys.stderr)
+        sys.exit(1)
 
     print("Installed claude-status into {}".format(settings_file))
     print("  statusLine: {}".format(cmd))
     print()
     print("Restart Claude Code to see your new status line!")
-    print()
-    print("Optional — per-subagent status rows in the agent panel")
-    print("(model/context fields need Claude Code 2.1.205+). Add to")
-    print("your settings.json, or run claude-status --setup:")
-    print()
-    print('  "subagentStatusLine": {{"type": "command", '
-          '"command": "{}"}}'.format(_subagent_command(theme_name)))
 
 
 def cmd_uninstall():
@@ -3581,11 +3574,10 @@ def cmd_uninstall():
         settings.pop("statusLine", None)
 
     try:
-        with open(settings_file, "w", encoding="utf-8") as f:
-            json.dump(settings, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-    except IOError as e:
+        _write_settings(settings_file, settings, ensure_ascii=False)
+    except OSError as e:
         print("Error writing settings: {}".format(e))
+        print("  {} was not changed.".format(settings_file))
         return
 
     if removed_sub:
@@ -3730,31 +3722,12 @@ def cmd_setup():
     print()
     cmd_install(theme_choice)
 
-    # Step 4b: optional per-subagent rows (v0.13.0). Opt-in question
-    # rather than unconditional write: --setup is interactive, so the
-    # user can check their Claude Code version; the setting's own
-    # minimum version is not documented upstream, and writing an
-    # unknown settings key on an old Claude Code may surface warnings.
-    subagent_enabled = False
-    try:
-        sub_input = input(
-            "Also enable per-subagent status rows in the agent panel?\n"
-            "  (task name, context %, elapsed — model/context need "
-            "Claude Code 2.1.205+) [y/N]: "
-        ).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        sub_input = ""
-    if sub_input in ("y", "yes"):
-        subagent_enabled = _install_subagent_hook(theme_choice)
-
     # Step 5: Summary
     print()
     print("Setup complete!")
     print("  Theme: {}".format(theme_choice))
     if budget is not None:
         print("  Budget: ${:.2f}/day".format(budget))
-    if subagent_enabled:
-        print("  Subagent rows: enabled")
     print()
     print("Tip: Add \"refreshInterval\": 10 to your statusLine config")
     print("     for periodic updates (clock, sessions, rate limits).")
@@ -3808,18 +3781,14 @@ def cmd_doctor():
             sl = settings.get("statusLine", "(not configured)")
             print("  statusLine: {}".format(sl))
             sub = settings.get("subagentStatusLine")
-            if sub is None:
-                print("  subagentStatusLine: (not configured — per-task "
-                      "agent rows disabled; see README)")
-            else:
+            if sub is not None:
+                # Removed upstream in Claude Code 2.1.323 (#139): the
+                # key still loads but is ignored there.
                 print("  subagentStatusLine: {}".format(sub))
-                if isinstance(sub, dict) and \
-                        "claude-status" in str(sub.get("command", "")) and \
-                        "--subagent" not in str(sub.get("command", "")):
-                    print("    note: command lacks --subagent — "
-                          "auto-detection covers it, but emits a "
-                          "per-tick stderr reminder; add the flag to "
-                          "silence it")
+                print("    note: Claude Code 2.1.323 and later ignore "
+                      "this setting (subagent rows always use the "
+                      "default look); it only applies to older "
+                      "versions and can be deleted")
             if isinstance(sl, dict):
                 ri = sl.get("refreshInterval")
                 if ri:
@@ -4052,7 +4021,8 @@ def main():
                         help="Print install state in machine-readable form (for scripts/agents)")
     parser.add_argument("--subagent", action="store_true",
                         help="Render subagentStatusLine task rows (JSONL) "
-                             "instead of the statusline")
+                             "instead of the statusline (Claude Code "
+                             "2.1.322 and earlier)")
     parser.add_argument("--theme", default="default",
                         choices=["default", "minimal", "powerline",
                                  "nord", "tokyo-night", "gruvbox", "rose-pine",
