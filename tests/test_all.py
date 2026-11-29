@@ -5883,16 +5883,18 @@ class TestSetupWizardUpdated(unittest.TestCase):
     def test_setup_success_shows_star_ask(self):
         """The star-ask epilogue (#114) prints once on the wizard's
         success path. Input completes all prompts (theme 1, budget
-        skip, subagent skip via EOF-safe default)."""
+        skip)."""
         result = subprocess.run(
             [sys.executable, "-m", "claude_statusline", "--setup"],
             capture_output=True, timeout=15,
-            input="1\n\nn\n",
+            input="1\n\n",
             encoding="utf-8", errors="replace",
             env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
         self.assertEqual(result.returncode, 0)
         self.assertIn("Setup complete!", result.stdout)
+        # #139: no per-subagent rows question any more.
+        self.assertNotIn("subagent", result.stdout.lower())
         self.assertEqual(
             result.stdout.count("github.com/mkalkere/claude-statusline"), 1,
             "star-ask must appear exactly once on success")
@@ -12725,6 +12727,10 @@ class TestSubagentInstallFunnel(unittest.TestCase):
         with open(self._settings, encoding="utf-8") as f:
             return json.load(f)
 
+    def _text(self):
+        with open(self._settings, encoding="utf-8") as f:
+            return f.read()
+
     def _capture(self, fn, *a):
         from io import StringIO
         old = sys.stdout
@@ -12735,37 +12741,112 @@ class TestSubagentInstallFunnel(unittest.TestCase):
         finally:
             sys.stdout = old
 
-    # --- _install_subagent_hook ---------------------------------------
+    # --- settings writes (#139) ----------------------------------------
 
-    def test_hook_install_fresh_file(self):
-        self._capture(self._cli._install_subagent_hook, "default")
-        s = self._read()
-        self.assertEqual(s["subagentStatusLine"]["command"],
-                         "claude-status --subagent")
+    def test_install_no_longer_offers_the_subagent_hook(self):
+        """Claude Code 2.1.323 removed subagentStatusLine: --install
+        must not write it or suggest it."""
+        out = self._capture(self._cli.cmd_install, "default")
+        self.assertNotIn("subagentStatusLine", self._read())
+        self.assertNotIn("subagent", out.lower())
 
-    def test_hook_install_preserves_existing_keys(self):
-        self._write({"statusLine": {"type": "command",
-                                    "command": "claude-status"},
-                     "otherKey": {"keep": True}})
-        self._capture(self._cli._install_subagent_hook, "nord")
+    def test_install_preserves_other_keys_and_leaves_no_temp_file(self):
+        self._write({"otherKey": {"keep": True}})
+        self._capture(self._cli.cmd_install, "nord")
         s = self._read()
-        self.assertEqual(s["subagentStatusLine"]["command"],
-                         "claude-status --theme nord --subagent")
         self.assertEqual(s["otherKey"], {"keep": True})
-        self.assertIn("statusLine", s)
+        self.assertEqual(s["statusLine"]["command"],
+                         "claude-status --theme nord")
+        self.assertEqual(sorted(os.listdir(self._dir)),
+                         ["settings.json", "settings.json.bak"])
 
-    def test_hook_install_unreadable_settings_returns_false(self):
-        with open(self._settings, "w") as f:
-            f.write("{corrupt json")
-        out_val = []
-        out = self._capture(
-            lambda: out_val.append(
-                self._cli._install_subagent_hook("default")))
-        self.assertFalse(out_val[0])
-        # File untouched — the corrupt original is preserved for the
-        # user to inspect, not clobbered.
-        with open(self._settings) as f:
-            self.assertEqual(f.read(), "{corrupt json")
+    def test_install_over_non_object_settings(self):
+        """A settings.json holding valid JSON that is not an object
+        used to crash --install with a TypeError."""
+        for text in ("[]", "42", '"x"', "null"):
+            with open(self._settings, "w") as f:
+                f.write(text)
+            out = self._capture(self._cli.cmd_install, "default")
+            self.assertIn("could not parse", out, text)
+            self.assertEqual(self._read()["statusLine"]["command"],
+                             "claude-status", text)
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name == "posix",
+                         "POSIX symlinks")
+    def test_symlinked_settings_keep_the_link(self):
+        """Dotfile managers symlink settings.json; the atomic replace
+        must write through to the target, not replace the link."""
+        real = os.path.join(self._dir, "dotfiles-settings.json")
+        with open(real, "w") as f:
+            json.dump({"keep": 1}, f)
+        os.symlink(real, self._settings)
+        self._capture(self._cli.cmd_install, "default")
+        self.assertTrue(os.path.islink(self._settings))
+        with open(real) as f:
+            target = json.load(f)
+        self.assertEqual(target["keep"], 1)
+        self.assertIn("statusLine", target)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX modes")
+    def test_settings_mode_is_kept(self):
+        import stat as stat_mod
+        self._write({})
+        os.chmod(self._settings, 0o600)
+        self._capture(self._cli.cmd_install, "default")
+        self.assertEqual(
+            stat_mod.S_IMODE(os.stat(self._settings).st_mode), 0o600)
+
+    def test_failed_write_leaves_settings_untouched(self):
+        original = {"statusLine": {"type": "command",
+                                   "command": "claude-status"},
+                    "otherKey": 1}
+        self._write(original)
+        before = self._text()
+        orig_replace = self._cli.os.replace
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        self._cli.os.replace = failing_replace
+        self.addCleanup(setattr, self._cli.os, "replace", orig_replace)
+        out = self._capture(self._cli.cmd_uninstall)
+        self.assertIn("Error writing settings", out)
+        self.assertEqual(self._text(), before)
+        self.assertEqual(sorted(os.listdir(self._dir)), ["settings.json"])
+        with self.assertRaises(OSError):
+            self._capture(self._cli.cmd_install, "default")
+        self.assertEqual(self._read(), original)
+
+    def _doctor_settings_lines(self):
+        import io as io_mod
+        saved = self._cli._detect_terminal_width_report
+        self._cli._detect_terminal_width_report = lambda data=None: (
+            120, [("test", "120 (winner)")])
+        self.addCleanup(setattr, self._cli,
+                        "_detect_terminal_width_report", saved)
+        saved_branch = self._cli.get_branch
+        self._cli.get_branch = lambda: "main"
+        self.addCleanup(setattr, self._cli, "get_branch", saved_branch)
+        buf = io_mod.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                contextlib.redirect_stderr(io_mod.StringIO()):
+            self._cli.cmd_doctor()
+        lines = buf.getvalue().splitlines()
+        return [l for i, l in enumerate(lines)
+                if "subagentStatusLine" in l
+                or (i and "subagentStatusLine" in lines[i - 1])]
+
+    def test_doctor_silent_about_subagents_when_absent(self):
+        self._write({"statusLine": {"type": "command",
+                                    "command": "claude-status"}})
+        self.assertEqual(self._doctor_settings_lines(), [])
+
+    def test_doctor_notes_the_hook_is_ignored_upstream(self):
+        self._write({"subagentStatusLine": {
+            "type": "command", "command": "claude-status --subagent"}})
+        lines = self._doctor_settings_lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("2.1.323", lines[1])
 
     # --- cmd_uninstall interactions -------------------------------------
 
