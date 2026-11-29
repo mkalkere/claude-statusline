@@ -1405,6 +1405,43 @@ class TestCacheDirHardening(unittest.TestCase):
         written = os.listdir(private)
         self.assertTrue(any(sha in name for name in written), written)
 
+    def test_home_cache_needs_an_absolute_home(self):
+        """expanduser returns "~" unchanged when it cannot find a home
+        directory; a cache relative to the current directory must not
+        be used."""
+        os.environ.pop("XDG_CACHE_HOME", None)
+        orig = os.path.expanduser
+        os.path.expanduser = lambda p: p
+        self.addCleanup(setattr, os.path, "expanduser", orig)
+        self.assertIsNone(self._sess._home_cache_dir())
+
+    def test_doctor_reports_the_cache_state(self):
+        import claude_statusline.cli as cli_mod
+        saved = cli_mod._detect_terminal_width_report
+        cli_mod._detect_terminal_width_report = lambda data=None: (
+            120, [("test", "120 (winner)")])
+        self.addCleanup(setattr, cli_mod,
+                        "_detect_terminal_width_report", saved)
+
+        def doctor():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                cli_mod.cmd_doctor()
+            return [l for l in buf.getvalue().splitlines()
+                    if "Cache dir:" in l]
+
+        private = os.path.join(self._root, "private")
+        os.makedirs(private)
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: private
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+        self.assertEqual(doctor(), ["  Cache dir:  {}".format(private)])
+        self._sess._cache_dir = lambda: self._tmp
+        lines = doctor()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("DISABLED", lines[0])
+
     def test_sweep_removes_orphaned_temp_files_after_an_hour(self):
         d = os.path.join(self._root, "private")
         os.makedirs(d)
