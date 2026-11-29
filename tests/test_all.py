@@ -1322,9 +1322,8 @@ class TestCacheDirHardening(unittest.TestCase):
         self.assertTrue(self._sess._is_private_dir(self._candidate()))
         self.assertEqual(self._real_cache_dir(), self._candidate())
 
-    def test_cache_dir_never_raises(self):
-        """hashlib.md5 raises ValueError on FIPS-mode Pythons; that
-        must turn into "no cache", not a blank status line."""
+    def _without_md5(self):
+        """Make hashlib.md5 raise, as it does on FIPS-mode Pythons."""
         orig_md5 = self._sess.hashlib.md5
 
         def no_md5(*a, **kw):
@@ -1332,9 +1331,57 @@ class TestCacheDirHardening(unittest.TestCase):
 
         self._sess.hashlib.md5 = no_md5
         self.addCleanup(setattr, self._sess.hashlib, "md5", orig_md5)
+
+    def test_short_hash_falls_back_to_sha256(self):
+        import hashlib as hashlib_mod
+        self.assertEqual(self._sess._short_hash("abc", 12),
+                         hashlib_mod.md5(b"abc").hexdigest()[:12])
+        self._without_md5()
+        self.assertEqual(self._sess._short_hash("abc", 12),
+                         hashlib_mod.sha256(b"abc").hexdigest()[:12])
+
+    def test_cache_dir_works_without_md5(self):
+        self._without_md5()
+        chosen = self._real_cache_dir()
+        self.assertTrue(chosen.startswith(
+            os.path.join(self._tmp, "claude_sl_")))
+        self.assertFalse(self._sess._cache_is_shared(chosen))
+
+    def test_cache_dir_never_raises(self):
+        """An error escaping from the directory checks turns into the
+        "no cache" answer, not a blank status line."""
+        orig = self._sess._make_private_dir
+
+        def broken(path):
+            raise ValueError("embedded null byte")
+
+        self._sess._make_private_dir = broken
+        self.addCleanup(setattr, self._sess, "_make_private_dir", orig)
         chosen = self._real_cache_dir()
         self.assertEqual(chosen, self._tmp)
         self.assertTrue(self._sess._cache_is_shared(chosen))
+
+    def test_sections_render_without_md5(self):
+        """The tools, activity and cache-age sections hash IDs and paths
+        into cache names; without md5 the line must still render."""
+        import claude_statusline.cli as cli_mod
+        self._without_md5()
+        private = os.path.join(self._root, "private")
+        os.makedirs(private)
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: private
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+        self.assertGreater(self._sess.get_session_tool_count("abc-123"), -1)
+        transcript = os.path.join(self._root, "t.jsonl")
+        with open(transcript, "w") as f:
+            f.write("")
+        out = cli_mod.render({
+            "git_branch": "main",
+            "session_id": "abc-123",
+            "transcript_path": transcript,
+            "model": {"display_name": "Opus"},
+        }, "default")
+        self.assertIn("main", out)
 
     def test_home_cache_needs_an_absolute_home(self):
         """expanduser returns "~" unchanged when it cannot find a home
@@ -1372,6 +1419,26 @@ class TestCacheDirHardening(unittest.TestCase):
         lines = doctor()
         self.assertEqual(len(lines), 1)
         self.assertIn("DISABLED", lines[0])
+
+    def test_sweep_removes_orphaned_temp_files_after_an_hour(self):
+        d = os.path.join(self._root, "private")
+        os.makedirs(d)
+        orig = self._sess._cache_dir
+        self._sess._cache_dir = lambda: d
+        self.addCleanup(setattr, self._sess, "_cache_dir", orig)
+        orphan = os.path.join(d, "tools_x.4242.tmp")
+        fresh = os.path.join(d, "tools_y.4243.tmp")
+        entry = os.path.join(d, "tools_z")
+        for p in (orphan, fresh, entry):
+            with open(p, "w") as f:
+                f.write("x")
+        two_hours_ago = time.time() - 7200
+        os.utime(orphan, (two_hours_ago, two_hours_ago))
+        os.utime(entry, (two_hours_ago, two_hours_ago))
+        self._sess._cleanup_stale_cache()
+        self.assertFalse(os.path.exists(orphan))
+        self.assertTrue(os.path.exists(fresh))   # may be mid-write
+        self.assertTrue(os.path.exists(entry))   # cache entries keep 2 days
 
     def _with_shared_root(self):
         """Point _cache_dir at the (test's) shared temp root."""

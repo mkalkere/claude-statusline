@@ -1,6 +1,5 @@
 """Git branch detection with cross-platform caching."""
 
-import hashlib
 import json
 import os
 import re
@@ -25,7 +24,7 @@ def _cwd_suffix():
         cwd = os.getcwd()
     except OSError:
         cwd = ""
-    return hashlib.md5(cwd.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return _sessions._short_hash(cwd, 12)
 
 
 def _git_cache_path(prefix):

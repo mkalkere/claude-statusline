@@ -3880,10 +3880,10 @@ def cmd_doctor():
     from . import sessions as _sessions_mod
     cache = _sessions_mod._cache_dir()
     if _sessions_mod._cache_is_shared(cache):
-        print("  Cache dir:  DISABLED (no directory owned by you and "
-              "closed to other users; checked the temp directory and "
-              "{})".format(_sessions_mod._home_cache_dir()
-                           or "~/.cache/claude-status"))
+        print("  Cache dir:  DISABLED (could not set up a directory "
+              "that only you can write to; tried the temp directory "
+              "and {})".format(_sessions_mod._home_cache_dir()
+                               or "~/.cache/claude-status"))
     else:
         print("  Cache dir:  {}".format(cache))
     print()

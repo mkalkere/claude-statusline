@@ -68,6 +68,19 @@ _PROJECTS_DIR = os.path.join(_CLAUDE_DIR, "projects")
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
+def _short_hash(text, length):
+    """Hex digest prefix used to turn paths and IDs into cache file
+    names. md5 is refused by Python builds running in FIPS mode
+    (ValueError); sha256 is always allowed there, so it is used
+    instead. Not a security function: only the names change."""
+    data = text.encode("utf-8", errors="replace")
+    try:
+        digest = hashlib.md5(data)
+    except ValueError:
+        digest = hashlib.sha256(data)
+    return digest.hexdigest()[:length]
+
+
 def _is_private_dir(path):
     """Whether `path` is safe to keep this user's cache in.
 
@@ -149,14 +162,12 @@ def _cache_dir():
     _read_cache and _write_cache do nothing there, the stale-file
     cleanup does not run there, and the daily-spend ledger refuses it
     (record_and_get_daily_spend). The same "no cache" answer is given
-    if anything here raises — for example hashlib.md5 on a Python
-    built in FIPS mode — so a caching problem can never blank the
-    status line. Tests redirect this function.
+    if an OSError or ValueError escapes from the steps here, so a
+    caching problem can never blank the status line. Tests redirect
+    this function.
     """
     try:
-        user_hash = hashlib.md5(
-            os.path.expanduser("~").encode("utf-8", "replace")
-        ).hexdigest()[:8]
+        user_hash = _short_hash(os.path.expanduser("~"), 8)
         path = os.path.join(tempfile.gettempdir(),
                             "claude_sl_{}".format(user_hash))
         if _make_private_dir(path):
@@ -235,7 +246,10 @@ def _write_cache(name, value):
 
 
 def _cleanup_stale_cache():
-    """Remove cache files older than 2 days to prevent accumulation."""
+    """Remove cache files older than 2 days, and temp files older than
+    an hour, to prevent accumulation. Temp files carry the writer's
+    process ID, so one left by a process killed mid-write is never
+    reused; no write takes an hour, so an older one is an orphan."""
     try:
         cache_dir = _cache_dir()
         if _cache_is_shared(cache_dir):
@@ -244,12 +258,14 @@ def _cleanup_stale_cache():
             return
         now = time.time()
         for entry in os.scandir(cache_dir):
-            if entry.is_file() and not entry.name.endswith(".tmp"):
-                try:
-                    if now - entry.stat().st_mtime > 172800:  # 2 days
-                        os.unlink(entry.path)
-                except OSError:
-                    pass
+            if not entry.is_file():
+                continue
+            max_age = 3600 if entry.name.endswith(".tmp") else 172800
+            try:
+                if now - entry.stat().st_mtime > max_age:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
     except OSError:
         pass
 
@@ -331,9 +347,7 @@ def get_session_tool_count(session_id):
     if not _SESSION_ID_RE.match(session_id):
         return 0
 
-    cache_key = "tools_{}".format(
-        hashlib.md5(session_id.encode("utf-8", errors="replace")).hexdigest()[:12]
-    )
+    cache_key = "tools_{}".format(_short_hash(session_id, 12))
     cached = _read_cache(cache_key, ttl=_TOOL_CACHE_TTL)
     if cached is not None:
         return cached.get("count", 0)
@@ -434,9 +448,7 @@ def get_session_activity_count(transcript_path):
     # on every render of a single huge assistant turn. The gave-up
     # key is checked first so a long turn doesn't trigger a 1 MiB
     # read just to discover what we already know.
-    path_hash = hashlib.md5(
-        transcript_path.encode("utf-8", errors="replace")
-    ).hexdigest()[:12]
+    path_hash = _short_hash(transcript_path, 12)
     cache_key = "activity_{}".format(path_hash)
     gave_up_key = "activity_gaveup_{}".format(path_hash)
 
@@ -512,9 +524,7 @@ def get_last_assistant_timestamp_ms(transcript_path):
     except (OSError, ValueError):
         return None
 
-    path_hash = hashlib.md5(
-        transcript_path.encode("utf-8", errors="replace")
-    ).hexdigest()[:12]
+    path_hash = _short_hash(transcript_path, 12)
     cache_key = "cache_age_ts_{}".format(path_hash)
 
     cached = _read_cache(cache_key, ttl=_CACHE_AGE_CACHE_TTL)
@@ -899,8 +909,7 @@ def _ledger_path(cache, day, session_id):
     The session_id is hashed (same convention as the activity cache) so
     raw IDs never become filenames.
     """
-    sid12 = hashlib.md5(
-        session_id.encode("utf-8", errors="replace")).hexdigest()[:12]
+    sid12 = _short_hash(session_id, 12)
     return os.path.join(cache, "spend_{}_{}.json".format(day, sid12))
 
 
@@ -1098,8 +1107,9 @@ def _safe_entry_num(entry, key):
 
 
 def _write_ledger(path, value):
-    """Atomic ledger write (tmp + os.replace), best-effort."""
-    tmp = path + ".tmp"
+    """Atomic ledger write (per-process tmp + os.replace),
+    best-effort."""
+    tmp = "{}.{}.tmp".format(path, os.getpid())
     try:
         with open(tmp, "w") as f:
             json.dump(value, f)
