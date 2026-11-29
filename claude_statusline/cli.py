@@ -1,6 +1,7 @@
 """CLI entry point for claude-status."""
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2724,7 +2726,7 @@ def render(data, theme_name="default"):
 # fallback (stderr breadcrumb suggests the flag).
 #
 # Claude Code 2.1.323 removed the setting (#139): the key still loads
-# but is ignored. The renderer stays for 2.1.205-2.1.322; --setup no
+# but is ignored. The renderer stays for 2.1.322 and earlier; --setup no
 # longer offers the hook and --doctor flags an entry as removable.
 
 # Terminal task statuses: rows are emitted only for tasks that are
@@ -3298,7 +3300,9 @@ def cmd_print_config():
       settings_path     absolute path to the settings.json we inspected
       settings_state    ok | missing | unreadable
       subagent          installed | installed_missing_flag | not_installed
-                        (state of the subagentStatusLine hook; the
+                        (state of the subagentStatusLine hook, kept
+                        for parser compatibility — Claude Code 2.1.323
+                        removed the hook; the
                         _missing_flag variant means the hook points at
                         claude-status but lacks --subagent)
 
@@ -3409,17 +3413,26 @@ def _write_settings(settings_file, settings, ensure_ascii=True):
 
     A symlinked settings.json (common with dotfile managers) is
     written through to its target, keeping the link, and the existing
-    file's permission bits are carried over to the replacement.
+    file's permission bits are carried over to the replacement. Being a
+    replacement rather than a rewrite, the new file belongs to the user
+    running the command and a hard link to the old one is not updated.
     Raises OSError if the write fails; the original is then untouched.
     """
     target = os.path.realpath(settings_file)
+    if os.path.islink(target):
+        # realpath gives up on a symlink loop and returns a link; the
+        # old in-place write failed there too, so fail the same way.
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links",
+                      settings_file)
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        mode = None
     tmp = "{}.{}.tmp".format(target, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2, ensure_ascii=ensure_ascii)
             f.write("\n")
-        if os.path.exists(target):
-            shutil.copymode(target, tmp)
         os.replace(tmp, target)
     except OSError:
         try:
@@ -3427,6 +3440,14 @@ def _write_settings(settings_file, settings, ensure_ascii=True):
         except OSError:
             pass
         raise
+    if mode is not None:
+        # Applied after the replace: copying a read-only mode onto the
+        # temp file first would stop it being cleaned up on Windows
+        # when the replace fails.
+        try:
+            os.chmod(target, mode)
+        except OSError:
+            pass
 
 
 def cmd_install(theme_name="default"):
@@ -3467,7 +3488,13 @@ def cmd_install(theme_name="default"):
     # Ensure directory exists
     os.makedirs(os.path.dirname(settings_file), exist_ok=True)
 
-    _write_settings(settings_file, settings)
+    try:
+        _write_settings(settings_file, settings)
+    except OSError as e:
+        print("Error writing settings: {}".format(e), file=sys.stderr)
+        print("  {} was not changed.".format(settings_file),
+              file=sys.stderr)
+        sys.exit(1)
 
     print("Installed claude-status into {}".format(settings_file))
     print("  statusLine: {}".format(cmd))
@@ -3992,7 +4019,8 @@ def main():
                         help="Print install state in machine-readable form (for scripts/agents)")
     parser.add_argument("--subagent", action="store_true",
                         help="Render subagentStatusLine task rows (JSONL) "
-                             "instead of the statusline")
+                             "instead of the statusline (Claude Code "
+                             "2.1.322 and earlier)")
     parser.add_argument("--theme", default="default",
                         choices=["default", "minimal", "powerline",
                                  "nord", "tokyo-night", "gruvbox", "rose-pine",

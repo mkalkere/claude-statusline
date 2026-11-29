@@ -9,16 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Per-subagent rows are no longer offered** ([#139](https://github.com/mkalkere/claude-statusline/issues/139)). Claude Code 2.1.323 removed the `subagentStatusLine` setting: subagent rows in the agent panel always use Claude Code's own look, and a settings file that still holds the key loads as before but the key does nothing. `claude-status --setup` no longer asks about the rows, `--install` no longer suggests the entry, and `--doctor` no longer reports a missing entry as something to fix; when the entry is present it notes that Claude Code 2.1.323 and later ignore it. `claude-status --subagent` still renders rows for Claude Code 2.1.205 to 2.1.322, `--uninstall` still removes the entry, and the `subagent=` line of `--print-config` is kept so parsers that expect a fixed line count keep working.
+- **Per-subagent rows are no longer offered** ([#139](https://github.com/mkalkere/claude-statusline/issues/139)). Claude Code 2.1.323 removed the `subagentStatusLine` setting: subagent rows in the agent panel always use Claude Code's own look, and a settings file that still holds the key loads as before but the key does nothing. `claude-status --setup` no longer asks about the rows, `--install` no longer suggests the entry, and `--doctor` no longer reports a missing entry as something to fix or checks the entry's command for `--subagent`; when the entry is present it notes that Claude Code 2.1.323 and later ignore it. `claude-status --subagent` still renders rows for Claude Code 2.1.322 and earlier, `--uninstall` still removes the entry, and the `subagent=` line of `--print-config` is kept so parsers that expect a fixed line count keep working.
 
 ### Fixed
 
-- **`--install` and `--uninstall` write settings.json atomically.** Both wrote the file in place, so a full disk or a crash mid-write could leave Claude Code with a truncated settings file. They now write a temporary file beside it and swap it in; if that fails the original is untouched. A symlinked settings.json (as dotfile managers set up) keeps its link, with the new content written to the file it points to, and the file's permissions are kept.
+- **`--install` and `--uninstall` write settings.json atomically.** Both wrote the file in place, so a full disk or a crash mid-write could leave Claude Code with a truncated settings file. They now write a temporary file beside it and swap it in; if that fails the original is untouched, and both commands say so instead of `--install` printing a traceback. A symlinked settings.json (as dotfile managers set up) keeps its link, with the new content written to the file it points to, and the file's permissions are kept.
 - **`--install` over a settings.json that is valid JSON but not an object** (for example `[]`) crashed with a `TypeError`. It is now handled like an unreadable file: the original is saved to `settings.json.bak` and a new settings file is written.
 
 ### Notes
 
-- 959 tests run (was 954: 8 added, 3 removed with the subagent hook installer). On Windows, 9 tests that need POSIX symlinks, ownership or permission bits are skipped; they run on the Linux and macOS CI jobs.
+- 961 tests run (was 954: 10 added, 3 removed with the subagent hook installer). On Windows, 10 tests that need POSIX symlinks, ownership or permission bits are skipped; they run on the Linux and macOS CI jobs.
 
 ## [0.17.1] - 2026-11-29
 

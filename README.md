@@ -103,7 +103,7 @@ The two tables below list each section under the line it belongs to. On a wide t
 
 Claude Code **2.1.323 removed** the `subagentStatusLine` setting: subagent rows in the agent panel now always use Claude Code's own look, and a settings file that still holds the key loads as before but the key does nothing. `claude-status --setup` no longer offers it, and `claude-status --doctor` points out an entry that can be deleted.
 
-On Claude Code 2.1.205 to 2.1.322 the hook still works. Add this next to your `statusLine` entry:
+On Claude Code 2.1.322 and earlier the hook still works (the per-task model and context fields need 2.1.205+; older versions show `[name] 23s`). Add this next to your `statusLine` entry:
 
 ```json
 "subagentStatusLine": {"type": "command", "command": "claude-status --subagent"}
@@ -375,7 +375,7 @@ If claude-status doesn't appear after installation:
 4. Try `python -m claude_statusline --setup` as a fallback
 5. Restart Claude Code after any configuration change
 
-**Why don't I see per-subagent rows?** Claude Code 2.1.323 removed the `subagentStatusLine` setting, so on current versions the agent panel always uses Claude Code's own rows and no status line tool can change them. On 2.1.205 to 2.1.322: rows only exist while subagents are running, the `subagentStatusLine` entry must be in `~/.claude/settings.json`, and Claude Code needs a restart after adding it.
+**Why don't I see per-subagent rows?** Claude Code 2.1.323 removed the `subagentStatusLine` setting, so on current versions the agent panel always uses Claude Code's own rows and no status line tool can change them. On 2.1.322 and earlier: rows only exist while subagents are running, the `subagentStatusLine` entry must be in `~/.claude/settings.json`, and Claude Code needs a restart after adding it.
 
 ## Uninstall
 

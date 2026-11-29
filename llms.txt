@@ -58,7 +58,7 @@ Opt-in sections (added to a custom theme's line list, not in the built-in themes
 
 ## Per-Subagent Status Rows
 
-Claude Code 2.1.323 removed the `subagentStatusLine` setting, so on current Claude Code the agent panel always uses its own rows. On Claude Code 2.1.205 to 2.1.322, `"subagentStatusLine": {"type": "command", "command": "claude-status --subagent"}` renders a row per running subagent: `[Explore] [###.....] 41% - 23s - Sonnet 5`.
+Claude Code 2.1.323 removed the `subagentStatusLine` setting, so on current Claude Code the agent panel always uses its own rows. On Claude Code 2.1.322 and earlier (per-task model and context fields need 2.1.205+), `"subagentStatusLine": {"type": "command", "command": "claude-status --subagent"}` renders a row per running subagent: `[Explore] [###.....] 41% - 23s - Sonnet 5`.
 
 ## Effort Levels
 

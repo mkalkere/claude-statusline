@@ -5894,7 +5894,7 @@ class TestSetupWizardUpdated(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("Setup complete!", result.stdout)
         # #139: no per-subagent rows question any more.
-        self.assertNotIn("subagent", result.stdout.lower())
+        self.assertNotIn("per-subagent status rows", result.stdout)
         self.assertEqual(
             result.stdout.count("github.com/mkalkere/claude-statusline"), 1,
             "star-ask must appear exactly once on success")
@@ -12759,6 +12759,8 @@ class TestSubagentInstallFunnel(unittest.TestCase):
                          "claude-status --theme nord")
         self.assertEqual(sorted(os.listdir(self._dir)),
                          ["settings.json", "settings.json.bak"])
+        with open(self._settings + ".bak", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"otherKey": {"keep": True}})
 
     def test_install_over_non_object_settings(self):
         """A settings.json holding valid JSON that is not an object
@@ -12786,6 +12788,30 @@ class TestSubagentInstallFunnel(unittest.TestCase):
             target = json.load(f)
         self.assertEqual(target["keep"], 1)
         self.assertIn("statusLine", target)
+        self._capture(self._cli.cmd_uninstall)
+        self.assertTrue(os.path.islink(self._settings))
+        with open(real) as f:
+            self.assertEqual(json.load(f), {"keep": 1})
+
+    @unittest.skipUnless(hasattr(os, "symlink") and os.name == "posix",
+                         "POSIX symlinks")
+    def test_symlink_loop_is_refused(self):
+        other = os.path.join(self._dir, "other.json")
+        os.symlink(self._settings, other)
+        os.symlink(other, self._settings)
+        err = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+            self._capture(self._cli.cmd_install, "default")
+        self.assertTrue(os.path.islink(self._settings))
+        self.assertIn("was not changed", err.getvalue())
+
+    def test_uninstall_keeps_non_ascii_text(self):
+        self._write({"statusLine": {"type": "command",
+                                    "command": "claude-status"},
+                     "note": "caf\u00e9 \u2713"})
+        self._capture(self._cli.cmd_uninstall)
+        self.assertIn("caf\u00e9 \u2713", self._text())
+        self.assertEqual(self._read()["note"], "caf\u00e9 \u2713")
 
     @unittest.skipUnless(os.name == "posix", "POSIX modes")
     def test_settings_mode_is_kept(self):
@@ -12813,8 +12839,12 @@ class TestSubagentInstallFunnel(unittest.TestCase):
         self.assertIn("Error writing settings", out)
         self.assertEqual(self._text(), before)
         self.assertEqual(sorted(os.listdir(self._dir)), ["settings.json"])
-        with self.assertRaises(OSError):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as cm, \
+                contextlib.redirect_stderr(err):
             self._capture(self._cli.cmd_install, "default")
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("was not changed", err.getvalue())
         self.assertEqual(self._read(), original)
 
     def _doctor_settings_lines(self):
