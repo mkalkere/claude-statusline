@@ -58,7 +58,7 @@ Opt-in sections (added to a custom theme's line list, not in the built-in themes
 
 ## Per-Subagent Status Rows
 
-claude-status also serves Claude Code's `subagentStatusLine` hook from the same binary, rendering a row per running subagent in the agent panel: `[Explore] [###.....] 41% - 23s - Sonnet 5` (task name, per-task context bar and percentage, elapsed time, model). Enable with `"subagentStatusLine": {"type": "command", "command": "claude-status --subagent"}` alongside the existing `statusLine` entry, or answer the prompt in `claude-status --setup`. Per-task model and context fields require Claude Code v2.1.205+; on older versions rows show `[name] 23s`. Output is JSONL (`{"id": ..., "content": ...}`) and every error path emits nothing, so a malformed payload can never corrupt the panel.
+Claude Code 2.1.323 removed the `subagentStatusLine` setting, so on current Claude Code the agent panel always uses its own rows. On Claude Code 2.1.205 to 2.1.322, `"subagentStatusLine": {"type": "command", "command": "claude-status --subagent"}` renders a row per running subagent: `[Explore] [###.....] 41% - 23s - Sonnet 5`.
 
 ## Effort Levels
 
