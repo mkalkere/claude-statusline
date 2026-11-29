@@ -45,8 +45,10 @@ def _cache_file():
 
 
 def _atomic_write(target, text):
-    """Write `text` to `target` via a temp file and os.replace."""
-    tmp = target + ".tmp"
+    """Write `text` to `target` via a per-process temp file and
+    os.replace, so concurrent sessions never publish each other's
+    half-written file."""
+    tmp = "{}.{}.tmp".format(target, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)

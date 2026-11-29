@@ -77,9 +77,8 @@ def _is_private_dir(path):
     user, who could then plant files this program reads (and shows in
     the user's terminal) or swap in a symlink for a file it writes.
 
-    Elsewhere the system temp directory is already private to each
-    user (Windows %TEMP%, and macOS's per-user $TMPDIR), so being a
-    directory is enough.
+    Without os.geteuid (Windows) the temp directory, %TEMP%, is
+    already private to each user, so being a directory is enough.
     """
     if not hasattr(os, "geteuid"):
         return os.path.isdir(path)
@@ -119,10 +118,18 @@ def _make_private_dir(path):
 
 def _home_cache_dir():
     """The per-user cache location under the home directory:
-    $XDG_CACHE_HOME/claude-status, else ~/.cache/claude-status."""
+    $XDG_CACHE_HOME/claude-status, else ~/.cache/claude-status.
+
+    None when no absolute location can be formed (expanduser leaves
+    "~" as-is when it cannot find a home directory, which would make
+    the result relative to whatever the current directory is).
+    """
     base = os.environ.get("XDG_CACHE_HOME")
     if not (isinstance(base, str) and os.path.isabs(base)):
-        base = os.path.join(os.path.expanduser("~"), ".cache")
+        home = os.path.expanduser("~")
+        if not os.path.isabs(home):
+            return None
+        base = os.path.join(home, ".cache")
     return os.path.join(base, "claude-status")
 
 
@@ -141,17 +148,24 @@ def _cache_dir():
     root itself is returned. Every caller treats that as "no cache":
     _read_cache and _write_cache do nothing there, the stale-file
     cleanup does not run there, and the daily-spend ledger refuses it
-    (record_and_get_daily_spend). Tests redirect this function.
+    (record_and_get_daily_spend). The same "no cache" answer is given
+    if anything here raises — for example hashlib.md5 on a Python
+    built in FIPS mode — so a caching problem can never blank the
+    status line. Tests redirect this function.
     """
-    user_hash = hashlib.md5(
-        os.path.expanduser("~").encode("utf-8", "replace")
-    ).hexdigest()[:8]
-    path = os.path.join(tempfile.gettempdir(), "claude_sl_{}".format(user_hash))
-    if _make_private_dir(path):
-        return path
-    fallback = _home_cache_dir()
-    if _make_private_dir(fallback):
-        return fallback
+    try:
+        user_hash = hashlib.md5(
+            os.path.expanduser("~").encode("utf-8", "replace")
+        ).hexdigest()[:8]
+        path = os.path.join(tempfile.gettempdir(),
+                            "claude_sl_{}".format(user_hash))
+        if _make_private_dir(path):
+            return path
+        fallback = _home_cache_dir()
+        if fallback is not None and _make_private_dir(fallback):
+            return fallback
+    except (OSError, ValueError):
+        pass
     return tempfile.gettempdir()
 
 
@@ -200,7 +214,9 @@ def _write_cache(name, value):
     if _cache_is_shared(cache_dir):
         return  # nowhere private to write: see _read_cache
     target = os.path.join(cache_dir, name)
-    tmp = target + ".tmp"
+    # Per-process temp name: two sessions writing the same entry at
+    # once must not truncate each other's half-written file.
+    tmp = "{}.{}.tmp".format(target, os.getpid())
     try:
         with open(tmp, "w") as f:
             json.dump(value, f)
@@ -874,15 +890,18 @@ def get_budget_scope():
     return scope if scope == "session" else "daily"
 
 
-def _ledger_path(day, session_id):
-    """Cache-dir path for one session's daily spend ledger file.
+def _ledger_path(cache, day, session_id):
+    """Path in `cache` (the directory the caller already resolved and
+    checked) for one session's daily spend ledger file. Taking it as
+    an argument rather than calling _cache_dir() again means the file
+    can only land in the directory that passed the ledger_usable check.
 
     The session_id is hashed (same convention as the activity cache) so
     raw IDs never become filenames.
     """
     sid12 = hashlib.md5(
         session_id.encode("utf-8", errors="replace")).hexdigest()[:12]
-    return os.path.join(_cache_dir(), "spend_{}_{}.json".format(day, sid12))
+    return os.path.join(cache, "spend_{}_{}.json".format(day, sid12))
 
 
 def _read_ledger(path):
@@ -970,7 +989,8 @@ def record_and_get_daily_spend(session_id, cost, duration_ms, _now=None):
     today = "{:04d}-{:02d}-{:02d}".format(t.tm_year, t.tm_mon, t.tm_mday)
 
     # Fallback guard: when _cache_dir() degrades to the SHARED temp
-    # root (its makedirs-failed fallback), skip ledger file IO
+    # root (its last resort when neither the temp nor the home location
+    # can be made private), skip ledger file IO
     # entirely — writing would put spend records world-readable in
     # /tmp, and READING would sum spend_* files plantable by any
     # local user directly into the displayed total. The own-session
@@ -1008,7 +1028,7 @@ def record_and_get_daily_spend(session_id, cost, duration_ms, _now=None):
     if cost is not None:
         cur = max(0.0, float(cost))
         if ledger_usable and session_id and isinstance(session_id, str):
-            path = _ledger_path(today, session_id)
+            path = _ledger_path(cache, today, session_id)
             own_name = os.path.basename(path)
             entry = _read_ledger(path)
             base = _safe_entry_num(entry, "base") if entry else None

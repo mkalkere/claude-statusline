@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.17.1] - 2026-10-25
+## [0.17.1] - 2026-11-29
 
 Security hardening release ([#137](https://github.com/mkalkere/claude-statusline/issues/137)). It matters on multi-user Linux and other POSIX machines where several people share one system temp directory; on macOS and Windows the temp directory is already private to each user. Nothing changes for well-formed use on a single-user machine.
 
@@ -19,17 +19,20 @@ Security hardening release ([#137](https://github.com/mkalkere/claude-statusline
 
 - **Branch names never carry control characters.** git refuses them in branch names, but a value read back from a cache file was printed as found. Control characters are now removed whichever way the branch name arrives, matching what v0.16.1 did for text from stdin.
 
+- **A caching problem can no longer blank the status line.** Looking up the cache directory now gives the "no cache" answer instead of raising when something goes wrong, for example on a Python built in FIPS mode, where the hash used to name the directory is refused. Cache and git temp files are named per process, so two sessions writing the same entry at once can no longer replace each other's half-written file. The daily-spend ledger is written to the directory that was checked for it, not to a second lookup of it.
+
 - **The stale-file sweep never runs in the shared temp root.** It deletes files older than two days from the cache directory; in the last-resort case where that was the temp root itself, it could have deleted other files there belonging to you.
 
 ### Changed
 
-- **Release pipeline hardening.** Every GitHub Action is now pinned to a full commit SHA rather than a movable tag (`actions/checkout` v7.0.1, `actions/setup-python` v7.0.0, `pypa/gh-action-pypi-publish` v1.14.2), most importantly in the workflow that is allowed to publish to PyPI. CI runs with a read-only token, the publish job no longer keeps git credentials after checkout, and a Dependabot configuration keeps the pinned actions up to date. The CI secrets scan now checks every commit in a push or pull request rather than only the last one, and also recognises GitHub, PyPI and Slack token formats.
+- **Release pipeline hardening.** Every GitHub Action is now pinned to a full commit SHA rather than a movable tag (`actions/checkout` v7.0.1, `actions/setup-python` v7.0.0, `pypa/gh-action-pypi-publish` v1.14.2), most importantly in the workflow that is allowed to publish to PyPI. CI runs with a read-only token, the publish job no longer keeps git credentials after checkout, and a Dependabot configuration keeps the pinned actions up to date. The CI secrets scan now checks every commit in a push or pull request rather than only the last one, also recognises GitHub, PyPI and Slack token formats, and fails if it cannot compute the diff instead of reporting that nothing was found.
+- `claude-status --doctor` shows the cache directory in use, or that caching is disabled because no directory could be confirmed private.
 - `SECURITY.md` lists what the package actually touches (it had grown since the list was written) and `ARCHITECTURE.md` describes the cache-directory rules.
 
 ### Notes
 
-- 938 tests pass (+16; 940 run, with 6 tests skipped on Windows that check POSIX ownership and permissions — they run on the Linux and macOS CI jobs). The ownership checks are tested with a symlink planted at the predictable path (not used, and the target's permissions left untouched), a world-writable directory of your own (tightened and used), a directory reporting a different owner (left alone and not used), the fallback to the home cache, and the no-cache last resort for reads, writes and the sweep. Git caching is tested for its location, atomic writes, planted cache contents, git output containing control characters, and the no-cache case.
-- No other changes found by the review needed a fix: subprocesses are only run with argument lists, transcript reads are confined to `~/.claude/`, settings writes are atomic, there are no dependencies, and a scan of the full git history found no committed credentials.
+- 950 tests run (was 924, +26). On Windows, 7 tests that check POSIX ownership and permissions are skipped; they run on the Linux and macOS CI jobs. The ownership checks are tested with a symlink planted at the predictable path (not used, and the target's permissions left untouched), a world-writable directory of your own (tightened and used), a directory reporting a different owner (left alone and not used), a directory that cannot be tightened (not used), the fallback to the home cache, the Windows rule exercised on every platform, a cache-directory lookup that raises, a home directory that cannot be found, and the no-cache last resort for reads, writes, the sweep and `--doctor`. Git caching is tested for its location, atomic writes, planted and undecodable cache contents, git output containing control characters, a failed write leaving no temp file behind, and the no-cache case.
+- No other changes found by the review needed a fix: subprocesses are only run with argument lists, transcript reads are confined to `~/.claude/`, there are no dependencies, and a scan of the full git history found no committed credentials.
 
 ## [0.17.0] - 2026-10-12
 

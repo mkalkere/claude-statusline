@@ -28,7 +28,8 @@ jobs:
           # Every commit in the pull request or push, not just the last one.
           if [ "$EVENT_NAME" = "pull_request" ]; then
             RANGE="origin/$BASE_REF...HEAD"
-          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+              && git rev-parse --verify -q "$BEFORE^{commit}" >/dev/null; then
             RANGE="$BEFORE..HEAD"
           else
             RANGE="HEAD~1..HEAD"
@@ -36,8 +37,13 @@ jobs:
           PATTERNS="sk-ant-|ANTHROPIC_API_KEY|ALPACA.*KEY|ALPACA.*SECRET|AKIA[A-Z0-9]{16}|BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|pypi-AgE[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}"
           # Added lines only, outside the workflow and hook definitions
           # (which contain the patterns themselves).
-          if git diff "$RANGE" -- . ':(exclude).github/hooks' ':(exclude).github/workflows' \
-              | grep -E '^\+' | grep -Ei "$PATTERNS"; then
+          # Diff to a file first: a failing `git diff` inside the `if`
+          # pipeline would otherwise read as "no secrets found".
+          if ! git diff "$RANGE" -- . ':(exclude).github/hooks' ':(exclude).github/workflows' > "$RUNNER_TEMP/scan.diff"; then
+            echo "::error::Could not diff $RANGE"
+            exit 1
+          fi
+          if grep -E '^\+' "$RUNNER_TEMP/scan.diff" | grep -Ei "$PATTERNS"; then
             echo "::error::Potential secrets detected in $RANGE"
             exit 1
           fi
