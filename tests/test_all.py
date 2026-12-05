@@ -1711,6 +1711,20 @@ class TestAutocompactRelativePct(unittest.TestCase):
         self.assertIn(raw, new)
         self.assertNotIn(scaled, new)
 
+    def test_invalid_tokens_leave_a_note_only_when_invalid(self):
+        n = self._cli._normalize
+        for value, noted in ((True, True), (-5, True), ("abc", True),
+                             (0, False), (420000, False)):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                n({"context_window": {"total_input_tokens": value}})
+            self.assertEqual("total_input_tokens" in err.getvalue(), noted,
+                             repr(value))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            n({"context_window": {}})
+        self.assertNotIn("total_input_tokens", err.getvalue())
+
     def test_fuzz_on_new_versions(self):
         """Every wrong type for total_input_tokens on the 2.1.336 path
         renders without raising."""

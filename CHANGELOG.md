@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Notes
 
-- 969 tests run (was 962, +7). On Windows, 11 tests that need POSIX symlinks, ownership or permission bits are skipped; they run on the Linux and macOS CI jobs.
+- 970 tests run (was 962, +8). On Windows, 11 tests that need POSIX symlinks, ownership or permission bits are skipped; they run on the Linux and macOS CI jobs.
 
 ## [0.17.2] - 2026-11-29
 

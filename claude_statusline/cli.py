@@ -1206,7 +1206,8 @@ def _render_sections_named(n, order, theme):
             # not the documented fill. Clamped to [0, 100]% of the
             # window so an out-of-spec value can't render ctx:12M/1M.
             # (Upstream scopes the new meaning to local sessions; the
-            # chip is unaffected either way since it uses tokens.)
+            # chip is unaffected either way when total_input_tokens
+            # is sent.)
             cs = _safe_num(context_size)
             p = _safe_num(pct)
             tin = n.get("total_input_tokens")
