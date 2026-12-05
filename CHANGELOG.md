@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.3] - 2026-12-05
+
+### Fixed
+
+- **Context readings on Claude Code 2.1.336 and later** ([#143](https://github.com/mkalkere/claude-statusline/issues/143)). Claude Code 2.1.336 changed `context_window.used_percentage` to count toward the auto-compact window, like `/context`, instead of the full context window. Two things relied on the old meaning:
+  - The opt-in `context_tokens` chip (`ctx:412K/1M`) worked out the tokens in context as that percentage of the window size, so it overstated them. It now uses `context_window.total_input_tokens`, which Claude Code documents as the tokens currently in context. On older versions that do not send it, the chip keeps the previous calculation.
+  - `compaction_threshold_pct` rescales the bar so that it is full at the compaction point. Claude Code's percentage now does that itself, so the bar was scaled twice and filled early. The setting is ignored on 2.1.336 and later.
+
+  The bar and the `!CTX` warning need no change: they now track the auto-compact point, which is what they are for. The Claude Code version comes from the `version` field on stdin; when it is missing, the older behavior is kept.
+
+### Notes
+
+- 968 tests run (was 962, +6). On Windows, 11 tests that need POSIX symlinks, ownership or permission bits are skipped; they run on the Linux and macOS CI jobs.
+
 ## [0.17.2] - 2026-11-29
 
 ### Changed

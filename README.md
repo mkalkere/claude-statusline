@@ -63,7 +63,7 @@ The two tables below list each section under the line it belongs to. On a wide t
 | Cost Rate | `~$3.6/hr` | Projected session cost per hour (session average, includes idle time; the `~` marks it as a projection). Hidden for sessions under a minute. Opt-in via custom theme. |
 | Rate Limits | `5h:34% 7d:18% ~2h` | API usage limits with reset countdown (Pro/Max only) |
 | Context Size | `(1M)` | Know if you're on a 200K or 1M context window |
-| Context Tokens | `ctx:412K/1M` | Absolute context usage — at 1M windows a percentage hides magnitude (40% ≈ 400K tokens re-billed every turn). Derived from the same signal as the bar (with a configured compaction threshold the bar rescales its fill toward the compaction point; the chip always shows the raw window fraction). Opt-in via custom theme. |
+| Context Tokens | `ctx:412K/1M` | Absolute context usage — at 1M windows a percentage hides magnitude (40% ≈ 400K tokens re-billed every turn). Counts the tokens in context (`total_input_tokens`) against the full window, so on Claude Code 2.1.336+ it can read lower than the bar, which fills toward the auto-compact point. Opt-in via custom theme. |
 | Context Warning | `!CTX` | Bold red alert at 85%+ context usage |
 
 ### Line 2 — Session Context
@@ -222,7 +222,7 @@ Or manually create `~/.claude/claude-status-budget.json`:
 - **Yellow**: 70–90% of budget
 - **Red (bold)**: 90%+ of budget
 
-**Compaction threshold:** When set, the context bar scales relative to the compaction point instead of the full context window. At 62%, the bar shows 100% when you reach 62% of the context window — the point where compaction triggers.
+**Compaction threshold:** When set, the context bar scales relative to the compaction point instead of the full context window. At 62%, the bar shows 100% when you reach 62% of the context window — the point where compaction triggers. Only needed before Claude Code 2.1.336: from that version Claude Code's own percentage already counts toward the auto-compact point, so the setting is ignored there.
 
 ## Periodic Updates
 
