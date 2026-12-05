@@ -319,6 +319,11 @@ def _normalize(data):
         cw.get("context_window_size"),
         flat_usage.get("context_size"),
     )
+    # Tokens currently in the context window. Read with _safe_num, not
+    # _coerce_token: a bad value here must not hide the cache section,
+    # which does not use it.
+    tin = _safe_num(cw.get("total_input_tokens"))
+    out["total_input_tokens"] = tin if tin is not None and tin >= 0 else None
 
     # Cost (nested or flat). The isinstance guard handles upstreams
     # that send `cost` as a number (older schemas) or string instead
@@ -664,6 +669,10 @@ def _normalize(data):
 
     # Claude Code version
     out["cc_version"] = _str_field(data.get("version"), "version")
+    parsed_version = _parse_cc_version(out["cc_version"])
+    out["pct_toward_autocompact"] = (
+        parsed_version is not None
+        and parsed_version >= _AUTOCOMPACT_PCT_MIN_CC_VERSION)
 
     # Rate limits (Pro/Max only, added in Claude Code v2.1.80).
     rl = data.get("rate_limits")
@@ -950,7 +959,10 @@ def _render_sections_named(n, order, theme):
     for section in order:
         sections.current = section
         if section == "bar" and pct is not None:
-            compaction = get_compaction_threshold()
+            # On 2.1.336+ the percentage already ends at the compaction
+            # point; rescaling it again would fill the bar early.
+            compaction = (None if n.get("pct_toward_autocompact")
+                          else get_compaction_threshold())
             bar_width = theme.get("bar_width", 20)
             sections.append(render_bar(pct, bar_width, theme, compaction))
 
@@ -1189,8 +1201,19 @@ def _render_sections_named(n, order, theme):
             # Hidden when either signal is missing/garbage. Percentage
             # clamped to [0, 100] (same bounds the bar enforces) so an
             # out-of-spec upstream pct can't render ctx:12M/1M.
+            #
+            # Claude Code 2.1.336 changed used_percentage to count
+            # toward the auto-compact window (#143), so pct × window no
+            # longer gives the tokens in context. The documented
+            # replacement, total_input_tokens, is used whenever it is
+            # sent; the derived value remains only for older versions.
             cs = _safe_num(context_size)
             p = _safe_num(pct)
+            tin = n.get("total_input_tokens")
+            if tin is not None and cs and cs > 0:
+                p = 100.0 * tin / cs
+            elif n.get("pct_toward_autocompact"):
+                p = None
             if cs and cs > 0 and p is not None:
                 p = max(0.0, min(100.0, p))
                 # round(), not bare int(): float representation error
@@ -1684,6 +1707,11 @@ _COMPACT_LAYOUT_MIN_COLS_RELAXED = 80
 # 3-tuple of ints. Pin 2.1.141 — the COLUMNS env is the load-bearing
 # signal that makes relaxed thresholds safe.
 _RELAXED_MIN_CC_VERSION = (2, 1, 141)
+
+# From Claude Code 2.1.336, context_window.used_percentage counts toward
+# the auto-compact window (like /context) rather than the full
+# context_window_size (#143).
+_AUTOCOMPACT_PCT_MIN_CC_VERSION = (2, 1, 336)
 
 # Sections to drop at each width breakpoint (widest first).
 # Below _FULL_LAYOUT_MIN_COLS: drop least-essential sections progressively.

@@ -1620,6 +1620,88 @@ class TestGitCacheHardening(unittest.TestCase):
         self.assertEqual(self._git._read_extras_cache(), {"stash": 2})
 
 
+class TestAutocompactRelativePct(unittest.TestCase):
+    """#143: from Claude Code 2.1.336 used_percentage counts toward the
+    auto-compact window, so the ctx chip uses total_input_tokens and the
+    bar no longer applies compaction_threshold_pct on top."""
+
+    def setUp(self):
+        import claude_statusline.cli as cli_mod
+        self._cli = cli_mod
+        self._saved = (THEMES["default"]["line1"], THEMES["default"]["line2"],
+                       cli_mod.get_branch, cli_mod.get_compaction_threshold)
+        cli_mod.get_branch = lambda: "main"
+        THEMES["default"]["line1"] = ["bar"]
+        THEMES["default"]["line2"] = ["context_tokens", "branch"]
+
+    def tearDown(self):
+        (THEMES["default"]["line1"], THEMES["default"]["line2"],
+         self._cli.get_branch,
+         self._cli.get_compaction_threshold) = self._saved
+
+    def _render(self, cw, version=None):
+        data = {"git_branch": "main", "context_window": cw}
+        if version is not None:
+            data["version"] = version
+        return re.sub(r"\x1b\[[0-9;]*m", "",
+                      self._cli.render(data, "default"))
+
+    def _chip(self, cw, version=None):
+        m = re.search(r"ctx:\S+", self._render(cw, version))
+        return m.group(0) if m else None
+
+    def test_version_gate(self):
+        n = self._cli._normalize
+        for version, expected in (("2.1.335", False), ("2.1.336", True),
+                                  ("2.2.0", True), ("v2.1.340", True),
+                                  ("", False), ("garbage", False)):
+            self.assertEqual(
+                n({"version": version})["pct_toward_autocompact"],
+                expected, version)
+        self.assertFalse(n({})["pct_toward_autocompact"])
+
+    def test_chip_uses_tokens_in_context_on_new_versions(self):
+        """At 2.1.336+ a 52% bar (toward auto-compact) with 420K tokens
+        in a 1M window must read ctx:420K/1M, not ctx:520K/1M."""
+        cw = {"context_window_size": 1_000_000, "used_percentage": 52,
+              "total_input_tokens": 420_000}
+        self.assertEqual(self._chip(cw, "2.1.336"), "ctx:420K/1M")
+
+    def test_chip_hidden_on_new_versions_without_tokens(self):
+        cw = {"context_window_size": 1_000_000, "used_percentage": 52}
+        self.assertIsNone(self._chip(cw, "2.1.336"))
+        for bad in ("abc", -5, float("nan"), None, [1], {"a": 1}):
+            cw["total_input_tokens"] = bad
+            self.assertIsNone(self._chip(cw, "2.1.336"), repr(bad))
+
+    def test_older_versions_keep_the_derived_value(self):
+        cw = {"context_window_size": 1_000_000, "used_percentage": 42}
+        self.assertEqual(self._chip(cw, "2.1.335"), "ctx:420K/1M")
+        self.assertEqual(self._chip(cw), "ctx:420K/1M")
+        cw["total_input_tokens"] = "abc"
+        self.assertEqual(self._chip(cw, "2.1.335"), "ctx:420K/1M")
+
+    def test_tokens_preferred_whenever_sent(self):
+        cw = {"context_window_size": 200_000, "used_percentage": 50,
+              "total_input_tokens": 100_000}
+        self.assertEqual(self._chip(cw, "2.1.300"), "ctx:100K/200K")
+        cw["total_input_tokens"] = 0
+        self.assertEqual(self._chip(cw, "2.1.336"), "ctx:0/200K")
+        cw["total_input_tokens"] = 900_000
+        self.assertEqual(self._chip(cw, "2.1.336"), "ctx:200K/200K")
+
+    def test_compaction_threshold_only_on_older_versions(self):
+        from claude_statusline.bar import render_bar
+        self._cli.get_compaction_threshold = lambda: 62.0
+        cw = {"context_window_size": 1_000_000, "used_percentage": 31}
+        strip = lambda t: re.sub(r"\x1b\[[0-9;]*m", "", t)
+        scaled = strip(render_bar(31, 20, THEMES["default"], 62.0))
+        raw = strip(render_bar(31, 20, THEMES["default"], None))
+        self.assertNotEqual(scaled, raw)
+        self.assertIn(scaled, self._render(cw, "2.1.335"))
+        self.assertIn(raw, self._render(cw, "2.1.336"))
+
+
 class TestContextTokensSection(unittest.TestCase):
     """`context_tokens` (#113): absolute context display ctx:412K/1M.
     Numerator DERIVED from used_percentage × window size so the chip
@@ -9999,6 +10081,7 @@ class _StdinRenderCase(unittest.TestCase):
             "cwd": "/home/user/projects/myapp",
             "context_window": {
                 "used_percentage": 8, "context_window_size": 200000,
+                "total_input_tokens": 15500,
                 "current_usage": {"input_tokens": 8500,
                                   "output_tokens": 1200,
                                   "cache_read_input_tokens": 2000,
