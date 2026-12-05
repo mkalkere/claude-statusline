@@ -319,11 +319,17 @@ def _normalize(data):
         cw.get("context_window_size"),
         flat_usage.get("context_size"),
     )
-    # Tokens currently in the context window. Read with _safe_num, not
+    # Tokens currently in the context window. Not read with
     # _coerce_token: a bad value here must not hide the cache section,
-    # which does not use it.
-    tin = _safe_num(cw.get("total_input_tokens"))
-    out["total_input_tokens"] = tin if tin is not None and tin >= 0 else None
+    # which does not use it. Booleans are rejected (_safe_num would
+    # turn True into 1).
+    raw_tin = cw.get("total_input_tokens")
+    tin = None if isinstance(raw_tin, bool) else _safe_num(raw_tin)
+    if tin is not None and tin < 0:
+        tin = None
+    if tin is None and raw_tin is not None:
+        _note("claude-status: ignoring invalid total_input_tokens value")
+    out["total_input_tokens"] = tin
 
     # Cost (nested or flat). The isinstance guard handles upstreams
     # that send `cost` as a number (older schemas) or string instead
@@ -1189,24 +1195,18 @@ def _render_sections_named(n, order, theme):
         elif section == "context_tokens":
             # Absolute context display "ctx:412K/1M" (#113). At 1M
             # windows a percentage hides magnitude — 40% is ~400K
-            # tokens re-billed every turn. The numerator is DERIVED
-            # (used_percentage × window size), not read from the token
-            # fields: used_percentage is upstream's authoritative
-            # fill signal and already drives the bar and !CTX, so
-            # deriving keeps this chip arithmetically consistent with
-            # the bar beside it (a 42% bar next to a chip reading
-            # 41.2% of the window would look like a bug). The
-            # input/cache token components are ambiguous as a fill
-            # measure — their sum is not the documented fill.
-            # Hidden when either signal is missing/garbage. Percentage
-            # clamped to [0, 100] (same bounds the bar enforces) so an
-            # out-of-spec upstream pct can't render ctx:12M/1M.
-            #
-            # Claude Code 2.1.336 changed used_percentage to count
-            # toward the auto-compact window (#143), so pct × window no
-            # longer gives the tokens in context. The documented
-            # replacement, total_input_tokens, is used whenever it is
-            # sent; the derived value remains only for older versions.
+            # tokens re-billed every turn. The numerator is
+            # total_input_tokens (tokens currently in context) when
+            # sent. Before Claude Code 2.1.336 used_percentage was a
+            # share of the full window, so pct × window size is the
+            # fallback there; from 2.1.336 it counts toward the
+            # auto-compact window (#143) and cannot be converted, so
+            # the chip is hidden without total_input_tokens. The
+            # current_usage components are not summed: their total is
+            # not the documented fill. Clamped to [0, 100]% of the
+            # window so an out-of-spec value can't render ctx:12M/1M.
+            # (Upstream scopes the new meaning to local sessions; the
+            # chip is unaffected either way since it uses tokens.)
             cs = _safe_num(context_size)
             p = _safe_num(pct)
             tin = n.get("total_input_tokens")
@@ -3841,7 +3841,9 @@ def cmd_doctor():
                 if "daily_budget_usd" in budget_data:
                     print("    daily_budget_usd: {}".format(budget_data["daily_budget_usd"]))
                 if "compaction_threshold_pct" in budget_data:
-                    print("    compaction_threshold_pct: {}".format(budget_data["compaction_threshold_pct"]))
+                    print("    compaction_threshold_pct: {} (ignored on "
+                          "Claude Code 2.1.336+)".format(
+                              budget_data["compaction_threshold_pct"]))
         except (json.JSONDecodeError, IOError) as e:
             print("  Budget: {} (INVALID: {})".format(budget_path, e))
     else:

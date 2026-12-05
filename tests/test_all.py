@@ -1654,6 +1654,7 @@ class TestAutocompactRelativePct(unittest.TestCase):
         n = self._cli._normalize
         for version, expected in (("2.1.335", False), ("2.1.336", True),
                                   ("2.2.0", True), ("v2.1.340", True),
+                                  ("2.1.336-rc.1", True),
                                   ("", False), ("garbage", False)):
             self.assertEqual(
                 n({"version": version})["pct_toward_autocompact"],
@@ -1670,16 +1671,20 @@ class TestAutocompactRelativePct(unittest.TestCase):
     def test_chip_hidden_on_new_versions_without_tokens(self):
         cw = {"context_window_size": 1_000_000, "used_percentage": 52}
         self.assertIsNone(self._chip(cw, "2.1.336"))
-        for bad in ("abc", -5, float("nan"), None, [1], {"a": 1}):
+        for bad in ("abc", -5, float("nan"), None, [1], {"a": 1},
+                    True, False):
             cw["total_input_tokens"] = bad
             self.assertIsNone(self._chip(cw, "2.1.336"), repr(bad))
+        self.assertIsNone(self._chip("not a dict", "2.1.336"))
 
     def test_older_versions_keep_the_derived_value(self):
         cw = {"context_window_size": 1_000_000, "used_percentage": 42}
         self.assertEqual(self._chip(cw, "2.1.335"), "ctx:420K/1M")
         self.assertEqual(self._chip(cw), "ctx:420K/1M")
-        cw["total_input_tokens"] = "abc"
-        self.assertEqual(self._chip(cw, "2.1.335"), "ctx:420K/1M")
+        for bad in ("abc", True, False, -1):
+            cw["total_input_tokens"] = bad
+            self.assertEqual(self._chip(cw, "2.1.335"), "ctx:420K/1M",
+                             repr(bad))
 
     def test_tokens_preferred_whenever_sent(self):
         cw = {"context_window_size": 200_000, "used_percentage": 50,
@@ -1689,6 +1694,8 @@ class TestAutocompactRelativePct(unittest.TestCase):
         self.assertEqual(self._chip(cw, "2.1.336"), "ctx:0/200K")
         cw["total_input_tokens"] = 900_000
         self.assertEqual(self._chip(cw, "2.1.336"), "ctx:200K/200K")
+        cw["total_input_tokens"] = "150000"
+        self.assertEqual(self._chip(cw, "2.1.336"), "ctx:150K/200K")
 
     def test_compaction_threshold_only_on_older_versions(self):
         from claude_statusline.bar import render_bar
@@ -1698,14 +1705,27 @@ class TestAutocompactRelativePct(unittest.TestCase):
         scaled = strip(render_bar(31, 20, THEMES["default"], 62.0))
         raw = strip(render_bar(31, 20, THEMES["default"], None))
         self.assertNotEqual(scaled, raw)
-        self.assertIn(scaled, self._render(cw, "2.1.335"))
-        self.assertIn(raw, self._render(cw, "2.1.336"))
+        old, new = self._render(cw, "2.1.335"), self._render(cw, "2.1.336")
+        self.assertIn(scaled, old)
+        self.assertNotIn(raw, old)
+        self.assertIn(raw, new)
+        self.assertNotIn(scaled, new)
+
+    def test_fuzz_on_new_versions(self):
+        """Every wrong type for total_input_tokens on the 2.1.336 path
+        renders without raising."""
+        for bad in ("abc", True, None, [], {}, -1, float("inf"), 1e400):
+            out = self._render({"context_window_size": 1_000_000,
+                                "used_percentage": 30,
+                                "total_input_tokens": bad}, "2.1.336")
+            self.assertIn("main", out, repr(bad))
 
 
 class TestContextTokensSection(unittest.TestCase):
     """`context_tokens` (#113): absolute context display ctx:412K/1M.
-    Numerator DERIVED from used_percentage × window size so the chip
-    always agrees arithmetically with the bar beside it."""
+    These payloads send neither a version nor total_input_tokens, so
+    they cover the pre-2.1.336 fallback: the numerator is derived from
+    used_percentage × window size (see TestAutocompactRelativePct)."""
 
     def _plain(self, s):
         return re.sub(r"\x1b\[[0-9;]*m", "", s)
